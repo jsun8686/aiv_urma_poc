@@ -4,7 +4,7 @@
 # ----------------------------------------------------------------------------------------------------------
 # 方案 B：CANN 官方"非混合编程"路径（对齐官方 AddKernelInvocationAcl 样例）
 #   - kernel：ascendc_fatbin_library 经 bisheng 编译为独立算子二进制（正式产物，
-#     符号保留原始名 poc_hcomm_write/poc_hcomm_read；不像 ascendc_library auto-gen
+#     符号保留原始名 poc_hcomm_write/poc_hcomm_read/poc_hcomm_mc；不像 ascendc_library auto-gen
 #     那样被改写成 <name>_0/_1——旧路径 aclrtBinaryGetFunction 107000 的根因）
 #   - host：纯 C++ 可执行，dlopen/dlsym libascendcl 后
 #     aclrtCreateBinary -> aclrtBinaryLoad -> aclrtBinaryGetFunction(原名)
@@ -65,33 +65,65 @@ if(NOT EXISTS ${ASCENDC_CMAKE})
 endif()
 include(${ASCENDC_CMAKE})
 
-# asc-devkit 根目录：提供 adv_api/hcomm/hcomm.h（AscendC::Hcomm 设备侧 API）与 kernel_operator.h
-if(NOT ASC_DEVKIT_ROOT)
+# hcomm.h（AscendC::Hcomm 设备侧 API）解析链，按优先级：
+#   1) -DASC_DEVKIT_ROOT=<dir>   用户显式指定的 asc-devkit（含 include/adv_api/hcomm/hcomm.h）
+#   2) CANN 自带 devkit          CANN 9.3.0-beta.1 起 hcomm.h 随包发布于 $ASCEND_HOME_PATH/asc/include，
+#                                无需任何外部参数（9.3.0 正式分支/主线已移除，仅 beta.1 及 9.2.x 保留）
+#   3) 独立 asc-devkit           ~/asc-devkit（历史布局，等价于 1 的默认取值）
+#   4) asc-comm 源码树           -DASC_COMM_ROOT=<asc-comm 根>，configure 期拼装 hcomm_compat 目录
+#                                （映射同官方 build_package.sh：include/aicore/hcomm→adv_api/hcomm、
+#                                src/aicore/hcomm→impl/comm_api/aicore/hcomm，使 hcomm.h 的
+#                                ../../../impl/comm_api/... 相对回溯在树内闭环）；
+#                                用于 9.2.1 及更早（无自带 devkit，hcomm 头只存在于 asc-comm 仓库）
+set(POC_HCOMM_INCLUDE_DIR "")
+if(ASC_DEVKIT_ROOT AND EXISTS "${ASC_DEVKIT_ROOT}/include/adv_api/hcomm/hcomm.h")
+    set(POC_HCOMM_INCLUDE_DIR "${ASC_DEVKIT_ROOT}/include")
+    message(STATUS "poc: hcomm.h from ASC_DEVKIT_ROOT = ${ASC_DEVKIT_ROOT}")
+elseif(EXISTS "$ENV{ASCEND_HOME_PATH}/asc/include/adv_api/hcomm/hcomm.h")
+    set(ASC_DEVKIT_ROOT "$ENV{ASCEND_HOME_PATH}/asc" CACHE PATH "asc-devkit root for hcomm.h")
+    set(POC_HCOMM_INCLUDE_DIR "$ENV{ASCEND_HOME_PATH}/asc/include")
+    # bundled devkit 的 c_api/defs/type.h 依赖 version/asc_devkit_version.h（位于 $ASCEND_HOME_PATH/include）
+    if(EXISTS "$ENV{ASCEND_HOME_PATH}/include/version/asc_devkit_version.h")
+        list(APPEND POC_HCOMM_INCLUDE_DIR "$ENV{ASCEND_HOME_PATH}/include")
+    endif()
+    message(STATUS "poc: hcomm.h from bundled devkit (CANN >= 9.3.0-beta.1), ASC_DEVKIT_ROOT = ${ASC_DEVKIT_ROOT}")
+elseif(EXISTS "$ENV{HOME}/asc-devkit/include/adv_api/hcomm/hcomm.h")
     set(ASC_DEVKIT_ROOT "$ENV{HOME}/asc-devkit" CACHE PATH "asc-devkit root for hcomm.h")
+    set(POC_HCOMM_INCLUDE_DIR "${ASC_DEVKIT_ROOT}/include")
+    message(STATUS "poc: hcomm.h from legacy ASC_DEVKIT_ROOT = ${ASC_DEVKIT_ROOT}")
+elseif(ASC_COMM_ROOT AND EXISTS "${ASC_COMM_ROOT}/include/aicore/hcomm/hcomm.h")
+    set(HCOMM_COMPAT_DIR ${CMAKE_BINARY_DIR}/hcomm_compat)
+    file(COPY ${ASC_COMM_ROOT}/include/aicore/hcomm/ DESTINATION ${HCOMM_COMPAT_DIR}/include/adv_api/hcomm)
+    file(COPY ${ASC_COMM_ROOT}/src/aicore/hcomm/ DESTINATION ${HCOMM_COMPAT_DIR}/impl/comm_api/aicore/hcomm)
+    set(POC_HCOMM_INCLUDE_DIR "${HCOMM_COMPAT_DIR}/include")
+    message(STATUS "poc: hcomm.h from ASC_COMM_ROOT = ${ASC_COMM_ROOT} (hcomm_compat assembled at ${HCOMM_COMPAT_DIR})")
+else()
+    message(FATAL_ERROR
+        "adv_api/hcomm/hcomm.h not found, 任选其一：\n"
+        "  - CANN >= 9.3.0-beta.1：自带 devkit 已含 hcomm.h，source set_env.sh 即可，无需额外参数\n"
+        "  - 独立 asc-devkit：-DASC_DEVKIT_ROOT=<dir>，或安装到 ~/asc-devkit\n"
+        "  - CANN <= 9.2.1：-DASC_COMM_ROOT=<asc-comm 源码根>")
 endif()
-if(NOT EXISTS ${ASC_DEVKIT_ROOT}/include/adv_api/hcomm/hcomm.h)
-    message(FATAL_ERROR "${ASC_DEVKIT_ROOT}/include/adv_api/hcomm/hcomm.h not found, set -DASC_DEVKIT_ROOT=<path>")
-endif()
-message(STATUS "poc: ASC_DEVKIT_ROOT = ${ASC_DEVKIT_ROOT}")
 
 # ── kernel：独立算子二进制（fatbin）──
 # cmake --install 后产物位于 ${CMAKE_INSTALL_PREFIX}/fatbin/poc_hcomm_kernel/poc_hcomm_kernel.o
 ascendc_fatbin_library(poc_hcomm_kernel
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/poc_hcomm_write.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/poc_hcomm_read.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/poc_hcomm_mc.cpp
 )
 if(COMMAND ascendc_include_directories)
     # 注意签名：ascendc_include_directories(<target> <scope> <dirs...>)，
     # 内部写入 <target>_interface 的 INCLUDES 属性传递给设备侧子工程
     ascendc_include_directories(poc_hcomm_kernel PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/common
-        ${ASC_DEVKIT_ROOT}/include
+        ${POC_HCOMM_INCLUDE_DIR}
     )
 else()
     # 兼容旧版 ascendc.cmake：退化为普通 target include
     target_include_directories(poc_hcomm_kernel PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/common
-        ${ASC_DEVKIT_ROOT}/include
+        ${POC_HCOMM_INCLUDE_DIR}
     )
 endif()
 

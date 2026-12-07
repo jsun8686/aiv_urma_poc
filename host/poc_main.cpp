@@ -55,6 +55,9 @@ struct PocOptions {
     std::string verify = "write";           // write | read
     uint32_t statusTimeoutSec = 120;
     std::string kernelImage;                // fatbin 路径，默认 <exe 同目录>/poc_hcomm_kernel.o
+    uint32_t channels = 1;                  // 通道数 = AIV 核数（blockDim），每核独立通道
+    std::string api = "batch";              // classic | batch：单/多通道经典路径 or 批量接口路径
+    uint32_t commitWqe = 32;                // batch 路径每多少次 Nbi 追加做一次 BatchCommit（1..32）
 };
 
 void Usage(const char *bin)
@@ -70,7 +73,11 @@ void Usage(const char *bin)
            "  --rootinfo PATH     rootinfo path (default /etc/hccl_rootinfo.json)\n"
            "  --verify write|read write: client->server write path; read: client pull from server\n"
            "  --status-timeout S  channel ready wait timeout seconds (default %u)\n"
-           "  --kernel-image PATH fatbin kernel image (default <exe_dir>/poc_hcomm_kernel.o)\n",
+           "  --kernel-image PATH fatbin kernel image (default <exe_dir>/poc_hcomm_kernel.o)\n"
+           "  --channels N        channel count = AIV blockDim (default 1, each core one channel)\n"
+           "  --api classic|batch batch: MakeBatchHandle/BatchCommit/Drain(handle) (default);\n"
+           "                      classic: Nbi<false> + Commit + Drain\n"
+           "  --commit-wqe N      WQEs per BatchCommit in batch mode, 1..32 (default 32)\n",
            bin, POC_DEFAULT_OOB_PORT, (unsigned long long)POC_DEFAULT_BUF_SIZE,
            (unsigned long long)POC_DEFAULT_CHUNK, POC_DEFAULT_HCOMM_PORT, 120U);
 }
@@ -110,6 +117,12 @@ int ParseArgs(int argc, char **argv, PocOptions &opt)
             opt.statusTimeoutSec = static_cast<uint32_t>(atoi(next("--status-timeout")));
         } else if (k == "--kernel-image") {
             opt.kernelImage = next("--kernel-image");
+        } else if (k == "--channels") {
+            opt.channels = static_cast<uint32_t>(atoi(next("--channels")));
+        } else if (k == "--api") {
+            opt.api = next("--api");
+        } else if (k == "--commit-wqe") {
+            opt.commitWqe = static_cast<uint32_t>(atoi(next("--commit-wqe")));
         } else if (k == "--help" || k == "-h") {
             Usage(argv[0]);
             exit(0);
@@ -134,6 +147,25 @@ int ParseArgs(int argc, char **argv, PocOptions &opt)
     if (opt.size < sizeof(uint64_t) || opt.chunk == 0) {
         printf("[POC][ERROR] --size must be >= 8 and --chunk must be > 0\n");
         return -1;
+    }
+    if (opt.channels == 0 || opt.channels > 256) {
+        printf("[POC][ERROR] --channels must be in 1..256\n");
+        return -1;
+    }
+    if (opt.api != "classic" && opt.api != "batch") {
+        printf("[POC][ERROR] --api must be classic or batch\n");
+        return -1;
+    }
+    if (opt.api == "batch") {
+        if (opt.commitWqe == 0 || opt.commitWqe > POC_MC_BATCH_WQEBB_MAX) {
+            printf("[POC][ERROR] --commit-wqe must be in 1..%u\n", POC_MC_BATCH_WQEBB_MAX);
+            return -1;
+        }
+        if (opt.chunk > 0xFFFFFFFFULL) {
+            printf("[POC][ERROR] batch api requires --chunk <= %llu (uint32 len param)\n",
+                   (unsigned long long)0xFFFFFFFFULL);
+            return -1;
+        }
     }
     return 0;
 }
@@ -319,12 +351,16 @@ std::string DecodeKernelStatus(uint64_t st)
             return "Nbi 全部入队，停在 Commit 之前/之中";
         case POC_STAGE_COMMIT_OK:
             return "Commit 成功，停在 Drain（超时/通道异常未完成）";
+        case POC_STAGE_BATCH_OK:
+            return "MakeBatchHandle 成功，停在批量追加/BatchCommit 中（仅 poc_hcomm_mc）";
         default:
             break;
     }
     if (st >= POC_STATUS_FAIL_BASE) {
         const uint64_t code = st - POC_STATUS_FAIL_BASE;
-        const char *stage = (code >= 0x400) ? "Drain" : (code >= 0x300) ? "Commit"
+        const char *stage = (code >= 0x800) ? "Drain(batchHandle)" : (code >= 0x700) ? "BatchCommit"
+                          : (code >= 0x600) ? "批量 Nbi 追加" : (code >= 0x500) ? "MakeBatchHandle"
+                          : (code >= 0x400) ? "Drain" : (code >= 0x300) ? "Commit"
                           : (code >= 0x200) ? "Nbi 分块" : (code >= 0x100) ? "Init" : "?";
         snprintf(buf, sizeof(buf), "%s 失败（内嵌码 %#llx）", stage, (unsigned long long)code);
         return buf;
@@ -336,7 +372,8 @@ std::string DecodeKernelStatus(uint64_t st)
 // AIV 引擎下发：attr 取值复刻 CANN 开源 acl_rt.h（SCHEM_MODE=1 / ENGINE_TYPE=3 / AIV=1 /
 // TIMEOUT_US=8），三 attr 组合对齐 HCCL 950 AIV 生产下发（hicann/hcomm
 // hccl_aiv_utils.cc::ExecuteKernelLaunchInner）；TIMEOUT_US 兜底防永久 hang
-int LaunchPocKernel(PocDynApi &api, void *func, void *stream, void *hostArgs, size_t argsSize)
+int LaunchPocKernel(PocDynApi &api, void *func, uint32_t blockDim, void *stream, void *hostArgs,
+                    size_t argsSize)
 {
     constexpr uint32_t POC_KERNEL_TIMEOUT_US = 60U * 1000U * 1000U;  // 60s
     PocLaunchKernelAttr attrs[3] {};
@@ -348,7 +385,7 @@ int LaunchPocKernel(PocDynApi &api, void *func, void *stream, void *hostArgs, si
     attrs[2].id = POC_LAUNCH_ATTR_ENGINE_TYPE;
     attrs[2].value.engineType = POC_ENGINE_TYPE_AIV;
     PocLaunchKernelCfg cfg {attrs, 3};
-    return api.aclrtLaunchKernelWithHostArgs(func, 1, stream, &cfg, hostArgs, argsSize, nullptr, 0);
+    return api.aclrtLaunchKernelWithHostArgs(func, blockDim, stream, &cfg, hostArgs, argsSize, nullptr, 0);
 }
 
 }  // namespace
@@ -382,13 +419,14 @@ int main(int argc, char **argv)
     void *devBuf = nullptr;
     void *statusBuf = nullptr;
     void *overflowBuf = nullptr;      // kernel 参数块 overflow 尾槽（8B 设备 buffer）
+    void *channelTblBuf = nullptr;    // poc_hcomm_mc：GM 通道句柄表（blockDim*8B）
+    std::vector<uint64_t> channels;   // 通道句柄表（server/client 对称创建，下标即核号）
     EndpointHandle endpoint = nullptr;
     HcommMemHandle memHandle = nullptr;
     void *memDesc = nullptr;
     uint32_t memDescLen = 0;
     bool memImported = false;
     std::vector<uint8_t> peerMemDesc;
-    ChannelHandle channel = 0;
     int oobFd = -1;
 
     do {
@@ -480,12 +518,13 @@ int main(int argc, char **argv)
             printf("[POC][ERROR] aclrtMalloc(%llu) ret=%d\n", (unsigned long long)opt.size, ret);
             break;
         }
-        ret = api.aclrtMalloc(&statusBuf, 64, 0);
+        const size_t statusBytes = static_cast<size_t>(opt.channels) * 64;  // 每核 64B 状态槽
+        ret = api.aclrtMalloc(&statusBuf, statusBytes, 0);
         if (ret != 0 || statusBuf == nullptr) {
             printf("[POC][ERROR] aclrtMalloc status ret=%d\n", ret);
             break;
         }
-        (void)api.aclrtMemset(statusBuf, 64, 0, 64);
+        (void)api.aclrtMemset(statusBuf, statusBytes, 0, statusBytes);
         // kernel 参数块 overflow 尾槽（8B 设备 buffer）：工具链为 kernel 恒追加尾参，
         // hostArgs 长度须覆盖
         ret = api.aclrtMalloc(&overflowBuf, 8, 0);
@@ -564,33 +603,43 @@ int main(int argc, char **argv)
         printf("[POC] MemImport ok, remote addr=%p size=%llu type=%d\n", remoteMem.addr,
                (unsigned long long)remoteMem.size, static_cast<int>(remoteMem.type));
 
-        // ── 9. 创建 AIV 引擎通道 ──
-        HcommChannelDesc chDesc;
-        if (HcommChannelDescInit(&chDesc, 1) != 0) {
-            printf("[POC][ERROR] HcommChannelDescInit failed\n");
+        // ── 9. 创建 AIV 引擎通道（多通道：一次批量创建，通道名按下标对称配对） ──
+        channels.resize(opt.channels);
+        std::vector<HcommChannelDesc> chDescs(opt.channels);
+        std::vector<std::string> chNames(opt.channels);
+        for (uint32_t i = 0; i < opt.channels; i++) {
+            if (HcommChannelDescInit(&chDescs[i], 1) != 0) {
+                printf("[POC][ERROR] HcommChannelDescInit(%u) failed\n", i);
+                ret = -1;
+                break;
+            }
+            chDescs[i].remoteEndpoint = peerDesc;
+            chDescs[i].notifyNum = 1;
+            chDescs[i].exchangeAllMems = true;  // 两端 endpoint 各只注册 1 块内存
+            chDescs[i].role = isServer ? HCOMM_SOCKET_ROLE_SERVER : HCOMM_SOCKET_ROLE_CLIENT;
+            chDescs[i].port = opt.hcommPort;  // server: 本地监听端口；client: 对端监听端口（两端配同一值）
+            chDescs[i].qos = 0;
+            chNames[i] = "poc_aiv_urma_" + std::to_string(i);  // 两端按下标生成同名，无需带外交换
+            chDescs[i].channelName = chNames[i].c_str();
+        }
+        if (ret != 0) {
             break;
         }
-        chDesc.remoteEndpoint = peerDesc;
-        chDesc.notifyNum = 1;
-        chDesc.exchangeAllMems = true;  // 两端 endpoint 各只注册 1 块内存
-        chDesc.role = isServer ? HCOMM_SOCKET_ROLE_SERVER : HCOMM_SOCKET_ROLE_CLIENT;
-        chDesc.port = opt.hcommPort;  // server: 本地监听端口；client: 对端监听端口（两端配同一值）
-        chDesc.qos = 0;
-        chDesc.channelName = "poc_aiv_urma";
 
-        ret = api.HcommChannelCreate(endpoint, COMM_ENGINE_AIV, &chDesc, 1, &channel);
-        if (ret != 0 || channel == 0) {
-            printf("[POC][ERROR] HcommChannelCreate(COMM_ENGINE_AIV) ret=%d\n", ret);
+        ret = api.HcommChannelCreate(endpoint, COMM_ENGINE_AIV, chDescs.data(), opt.channels,
+                                     channels.data());
+        if (ret != 0) {
+            printf("[POC][ERROR] HcommChannelCreate(COMM_ENGINE_AIV, %u) ret=%d\n", opt.channels, ret);
             break;
         }
-        printf("[POC] HcommChannelCreate ok, channel=0x%llx, polling status ...\n",
-               (unsigned long long)channel);
+        printf("[POC] HcommChannelCreate ok, channels=%u first=0x%llx, polling status ...\n",
+               opt.channels, (unsigned long long)channels[0]);
 
         // ── 10. 轮询通道就绪（HCOMM_CHANNEL_STATUS_READY = 0） ──
         bool ready = false;
         for (uint32_t waited = 0; waited < opt.statusTimeoutSec * 10U; waited++) {
             int32_t status = -1;
-            ret = api.HcommChannelGetStatus(&channel, 1, &status);
+            ret = api.HcommChannelGetStatus(channels.data(), opt.channels, &status);
             if (ret != 0) {
                 printf("[POC][ERROR] HcommChannelGetStatus ret=%d\n", ret);
                 break;
@@ -625,7 +674,66 @@ int main(int argc, char **argv)
             // 方案 B：channel READY 后加载 fatbin 并取 Function（仅 client 需要启动内核）
             const std::string kernelImage =
                 opt.kernelImage.empty() ? DefaultKernelImagePath() : opt.kernelImage;
-            const char *funcName = (opt.verify == "write") ? "poc_hcomm_write" : "poc_hcomm_read";
+            // 多通道或 batch 接口走 poc_hcomm_mc（blockDim=通道数）；单通道 classic 保持原两 kernel
+            const bool useMc = (opt.channels > 1) || (opt.api == "batch");
+            const char *funcName = nullptr;
+            uint64_t kargs[9] {};
+            uint32_t blockDim = 1;
+            if (useMc) {
+                funcName = "poc_hcomm_mc";
+                // 通道句柄表下发：GM buffer 填 blockDim 个句柄，kernel 按 GetBlockIdx() 取本核通道
+                ret = api.aclrtMalloc(&channelTblBuf, opt.channels * sizeof(uint64_t), 0);
+                if (ret != 0 || channelTblBuf == nullptr) {
+                    printf("[POC][ERROR] aclrtMalloc channelTbl ret=%d\n", ret);
+                    if (opt.verify == "read") {
+                        (void)NotifyReadResult(oobFd, false);
+                    }
+                    break;
+                }
+                ret = api.aclrtMemcpy(channelTblBuf, opt.channels * sizeof(uint64_t), channels.data(),
+                                      opt.channels * sizeof(uint64_t), 1 /*H2D*/);
+                if (ret != 0) {
+                    printf("[POC][ERROR] channelTbl H2D ret=%d\n", ret);
+                    if (opt.verify == "read") {
+                        (void)NotifyReadResult(oobFd, false);
+                    }
+                    break;
+                }
+                blockDim = opt.channels;
+                const uint64_t commitWqe = (opt.api == "batch") ? opt.commitWqe : 0;
+                const uint64_t isRead = (opt.verify == "read") ? 1 : 0;
+                // 参数拍平为 8 个 uint64（与 kernel 签名一致）+ 8B overflow 尾槽 = 72B，
+                // 与 fatbin __CCE_KernelArgSize NOTE 口径对齐
+                kargs[0] = reinterpret_cast<uint64_t>(channelTblBuf);
+                kargs[1] = reinterpret_cast<uint64_t>(devBuf);
+                kargs[2] = reinterpret_cast<uint64_t>(remoteMem.addr);
+                kargs[3] = opt.size;
+                kargs[4] = opt.chunk;
+                kargs[5] = commitWqe;
+                kargs[6] = isRead;
+                kargs[7] = reinterpret_cast<uint64_t>(statusBuf);
+                kargs[8] = reinterpret_cast<uint64_t>(overflowBuf);
+                printf("[POC] launch args(mc): tbl=%#llx local=%#llx remote=%#llx size=%llu chunk=%llu "
+                       "commitWqe=%llu isRead=%llu status=%#llx blocks=%u\n",
+                       (unsigned long long)kargs[0], (unsigned long long)kargs[1],
+                       (unsigned long long)kargs[2], (unsigned long long)kargs[3],
+                       (unsigned long long)kargs[4], (unsigned long long)kargs[5],
+                       (unsigned long long)kargs[6], (unsigned long long)kargs[7], blockDim);
+            } else {
+                funcName = (opt.verify == "write") ? "poc_hcomm_write" : "poc_hcomm_read";
+                // 参数拍平为 6 个 uint64（与 kernel 签名一致）+ 8B overflow 尾槽 = 56B
+                kargs[0] = channels[0];
+                kargs[1] = reinterpret_cast<uint64_t>(devBuf);
+                kargs[2] = reinterpret_cast<uint64_t>(remoteMem.addr);
+                kargs[3] = opt.size;
+                kargs[4] = opt.chunk;
+                kargs[5] = reinterpret_cast<uint64_t>(statusBuf);
+                kargs[6] = reinterpret_cast<uint64_t>(overflowBuf);
+                printf("[POC] launch args: channel=%#llx local=%#llx remote=%#llx size=%llu chunk=%llu status=%#llx\n",
+                       (unsigned long long)kargs[0], (unsigned long long)kargs[1],
+                       (unsigned long long)kargs[2], (unsigned long long)kargs[3],
+                       (unsigned long long)kargs[4], (unsigned long long)kargs[5]);
+            }
             void *func = nullptr;
             if (LoadPocKernel(api, kernelImage, funcName, kernelBin, binHandle, func) != 0) {
                 if (opt.verify == "read") {
@@ -634,22 +742,8 @@ int main(int argc, char **argv)
                 break;
             }
 
-            // 参数拍平为 6 个 uint64（与 kernel 签名一致）+ 8B overflow 尾槽 = 56B，
-            // 与 fatbin __CCE_KernelArgSize NOTE 口径对齐
-            uint64_t kargs[7] = {channel,
-                                 reinterpret_cast<uint64_t>(devBuf),
-                                 reinterpret_cast<uint64_t>(remoteMem.addr),
-                                 opt.size,
-                                 opt.chunk,
-                                 reinterpret_cast<uint64_t>(statusBuf),
-                                 reinterpret_cast<uint64_t>(overflowBuf)};
-            printf("[POC] launch args: channel=%#llx local=%#llx remote=%#llx size=%llu chunk=%llu status=%#llx\n",
-                   (unsigned long long)kargs[0], (unsigned long long)kargs[1],
-                   (unsigned long long)kargs[2], (unsigned long long)kargs[3],
-                   (unsigned long long)kargs[4], (unsigned long long)kargs[5]);
-
             const uint64_t t0 = PocNowUs();
-            ret = LaunchPocKernel(api, func, stream, kargs, sizeof(kargs));
+            ret = LaunchPocKernel(api, func, blockDim, stream, kargs, sizeof(uint64_t) * (useMc ? 9 : 7));
             if (ret != 0) {
                 printf("[POC][ERROR] aclrtLaunchKernelWithHostArgs(%s) ret=%d\n", funcName, ret);
                 if (opt.verify == "read") {
@@ -667,8 +761,9 @@ int main(int argc, char **argv)
             }
             const uint64_t t1 = PocNowUs();
 
-            uint64_t statusHost = 0;
-            ret = api.aclrtMemcpy(&statusHost, sizeof(statusHost), statusBuf, sizeof(statusHost), 2 /*D2H*/);
+            std::vector<uint64_t> statusSlots(blockDim * 8, 0);
+            ret = api.aclrtMemcpy(statusSlots.data(), statusSlots.size() * sizeof(uint64_t), statusBuf,
+                                  statusSlots.size() * sizeof(uint64_t), 2 /*D2H*/);
             if (ret != 0) {
                 printf("[POC][ERROR] read kernel status ret=%d\n", ret);
                 if (opt.verify == "read") {
@@ -676,11 +771,55 @@ int main(int argc, char **argv)
                 }
                 break;
             }
-            printf("[POC] kernel done in %llu us, status=%llu (%s)\n", (unsigned long long)(t1 - t0),
-                   (unsigned long long)statusHost, DecodeKernelStatus(statusHost).c_str());
-            if (statusHost != POC_STATUS_OK) {
-                printf("[POC][ERROR] kernel status not OK: 0x%llx (%s)\n", (unsigned long long)statusHost,
-                       DecodeKernelStatus(statusHost).c_str());
+            uint32_t badCore = blockDim;
+            for (uint32_t c = 0; c < blockDim; c++) {
+                if (statusSlots[c * 8] != POC_STATUS_OK) {
+                    badCore = c;
+                    break;
+                }
+            }
+            printf("[POC] kernel done in %llu us, agg=%llu bytes, bw=%.1f GB/s, cores=%u%s\n",
+                   (unsigned long long)(t1 - t0),
+                   (unsigned long long)opt.size * blockDim,
+                   (t1 > t0) ? (static_cast<double>(opt.size) * blockDim / (t1 - t0) / 1000.0) : 0.0,
+                   blockDim, (badCore == blockDim) ? " all OK" : "");
+            if (useMc) {
+                // 阶段耗时统计：kernel 每核回写 word[1..6]=total/init/append/commit/drain 周期数与 wqe 数，
+                // 按平均 total cycles 对 wall time 标定核频（cycles/us = MHz），折算各阶段 us
+                uint64_t totCyc = 0;
+                for (uint32_t c = 0; c < blockDim; c++) {
+                    totCyc += statusSlots[c * 8 + 1];
+                }
+                const double impliedMhz =
+                    (t1 > t0 && totCyc > 0)
+                        ? static_cast<double>(totCyc) / static_cast<double>(blockDim) / static_cast<double>(t1 - t0)
+                        : 1.0;  // 无有效计数时退化为 1.0 防除零，数值仅作占位
+                const double mhz = impliedMhz > 0.0 ? impliedMhz : 1.0;
+                printf("[POC] phase timing (implied core clock %.0f MHz; cells are cycles/us):\n", impliedMhz);
+                printf("[POC] %4s %14s %14s %14s %14s %14s %9s %11s\n", "core", "total", "init",
+                       "append(sqe)", "commit", "drain(cq)", "wqe", "append ns/wqe");
+                double sum[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+                for (uint32_t c = 0; c < blockDim; c++) {
+                    const uint64_t *w = &statusSlots[c * 8];
+                    const double appNs = (w[6] > 0)
+                        ? static_cast<double>(w[3]) / mhz * 1000.0 / static_cast<double>(w[6]) : 0.0;
+                    printf("[POC] %4u %7llu/%6.1f %7llu/%6.1f %7llu/%6.1f %7llu/%6.1f %7llu/%6.1f %9llu %11.1f\n",
+                           c, (unsigned long long)w[1], w[1] / mhz, (unsigned long long)w[2], w[2] / mhz,
+                           (unsigned long long)w[3], w[3] / mhz, (unsigned long long)w[4], w[4] / mhz,
+                           (unsigned long long)w[5], w[5] / mhz, (unsigned long long)w[6], appNs);
+                    for (int k = 0; k < 5; k++) {
+                        sum[k] += static_cast<double>(w[1 + k]);
+                    }
+                }
+                printf("[POC] %4s %7.0f/%6.1f %7.0f/%6.1f %7.0f/%6.1f %7.0f/%6.1f %7.0f/%6.1f\n", "avg",
+                       sum[0] / blockDim, sum[0] / blockDim / mhz, sum[1] / blockDim, sum[1] / blockDim / mhz,
+                       sum[2] / blockDim, sum[2] / blockDim / mhz, sum[3] / blockDim, sum[3] / blockDim / mhz,
+                       sum[4] / blockDim, sum[4] / blockDim / mhz);
+            }
+            if (badCore != blockDim) {
+                printf("[POC][ERROR] core %u status not OK: 0x%llx (%s)\n", badCore,
+                       (unsigned long long)statusSlots[badCore * 8],
+                       DecodeKernelStatus(statusSlots[badCore * 8]).c_str());
                 if (opt.verify == "read") {
                     (void)NotifyReadResult(oobFd, false);
                 }
@@ -751,8 +890,8 @@ int main(int argc, char **argv)
     } while (false);
 
     // ── 清理 ──
-    if (channel != 0) {
-        (void)api.HcommChannelDestroy(&channel, 1);
+    if (!channels.empty() && channels[0] != 0) {
+        (void)api.HcommChannelDestroy(channels.data(), static_cast<uint32_t>(channels.size()));
     }
     if (memImported && !peerMemDesc.empty()) {
         (void)api.HcommMemUnimport(endpoint, peerMemDesc.data(), static_cast<uint32_t>(peerMemDesc.size()));
@@ -774,6 +913,9 @@ int main(int argc, char **argv)
     }
     if (overflowBuf != nullptr) {
         (void)api.aclrtFree(overflowBuf);
+    }
+    if (channelTblBuf != nullptr) {
+        (void)api.aclrtFree(channelTblBuf);
     }
     if (devBuf != nullptr) {
         (void)api.aclrtFree(devBuf);

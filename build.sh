@@ -30,10 +30,20 @@ export ASCEND_CANN_PACKAGE_PATH="${ASCEND_CANN_PACKAGE_PATH:-${ASCEND_HOME_PATH}
 # 全量清建：PoC 体量小，且 fatbin 增量行为未验证
 rm -rf "${BUILD_DIR}"
 
+# hcomm.h 由 CMakeLists.txt 解析链自动定位（CANN>=9.3.0-beta.1 自带 devkit 无需参数）；
+# 仅当用户显式设置了 ASC_DEVKIT_ROOT / ASC_COMM_ROOT 环境变量时才透传
+EXTRA_CMAKE_ARGS=()
+if [ -n "${ASC_DEVKIT_ROOT}" ]; then
+    EXTRA_CMAKE_ARGS+=("-DASC_DEVKIT_ROOT=${ASC_DEVKIT_ROOT}")
+fi
+if [ -n "${ASC_COMM_ROOT}" ]; then
+    EXTRA_CMAKE_ARGS+=("-DASC_COMM_ROOT=${ASC_COMM_ROOT}")
+fi
+
 cmake -S "${SCRIPT_DIR}" -B "${BUILD_DIR}" \
     -DSOC_VERSION="${SOC_VERSION}" \
     -DASCEND_CANN_PACKAGE_PATH="${ASCEND_CANN_PACKAGE_PATH}" \
-    -DASC_DEVKIT_ROOT="${ASC_DEVKIT_ROOT:-$HOME/asc-devkit}" \
+    "${EXTRA_CMAKE_ARGS[@]}" \
     -DCMAKE_BUILD_TYPE=RELEASE \
     -DCMAKE_INSTALL_PREFIX="${BUILD_DIR}"
 cmake --build "${BUILD_DIR}" -j"$(nproc)"

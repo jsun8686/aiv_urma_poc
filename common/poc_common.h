@@ -36,6 +36,22 @@ constexpr uint64_t POC_STAGE_ENTERED = 0xE1;    // 已进入 kernel（block0）
 constexpr uint64_t POC_STAGE_INIT_OK = 0xE2;    // Hcomm Init 成功
 constexpr uint64_t POC_STAGE_QUEUE_OK = 0xE3;   // 分块 WriteNbi/ReadNbi 全部入队
 constexpr uint64_t POC_STAGE_COMMIT_OK = 0xE4;  // Commit 成功（Drain 前）
+constexpr uint64_t POC_STAGE_BATCH_OK = 0xE5;   // batch 路径 MakeBatchHandle 成功（仅 poc_hcomm_mc）
+
+// poc_hcomm_mc（多通道批量摸底 kernel）下传参数；commitWqe==0 走 classic 路径，>0 走 batch 路径
+struct PocMcKernelArgs {
+    uint64_t channel;     // 本核绑定的 ChannelHandle（host 经 GM channelTbl 按下标下发）
+    uint64_t localAddr;   // 本端 GM buffer 地址
+    uint64_t remoteAddr;  // 对端 GM buffer 地址（HcommMemImport 得到的 remoteMem.addr）
+    uint64_t size;        // 单核搬运总字节数（各核相同）
+    uint64_t chunkSize;   // 每次 Nbi 的分块字节数（batch 路径受 uint32_t len 约束）
+    uint64_t commitWqe;   // batch 路径每多少次追加做一次 BatchCommit；0 = classic 路径
+    uint64_t isRead;      // 1=对端->本地（ReadNbi），0=本地->对端（WriteNbi）
+    uint64_t statusAddr;  // 本核状态槽基址（host 分配 blockDim*64B，每核 64B 槽）
+};
+
+constexpr uint32_t POC_MC_BATCH_BUF_SIZE = 2048;   // 批量 WQE 准备缓冲：32 WQEBB，与 hcomm 批量路径对齐
+constexpr uint32_t POC_MC_BATCH_WQEBB_MAX = POC_MC_BATCH_BUF_SIZE / 64;  // 单批最大 WQE 数（每 WQEBB 64B）
 
 // 默认参数
 constexpr uint64_t POC_DEFAULT_BUF_SIZE = 1ULL << 20;  // 1MB
