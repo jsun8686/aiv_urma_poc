@@ -652,20 +652,32 @@ int main(int argc, char **argv)
                opt.channels, (unsigned long long)channels[0]);
 
         // ── 10. 轮询通道就绪（HCOMM_CHANNEL_STATUS_READY = 0） ──
+        // 注意：GetStatus 第三参 statusList 是 listNum 长度的逐通道状态数组出参（见
+        // include/hcomm/hcomm_res.h），必须传足额缓冲：传单个栈标量会越界写砸栈帧
+        // （48 通道写 192B 曾致 READY 后段错误，8 通道仅溢出 28B 侥幸存活）。
+        // 且 READY 须全部通道就绪，不能只看第 0 条。
         bool ready = false;
+        std::vector<int32_t> chStatus(opt.channels, -1);
         for (uint32_t waited = 0; waited < opt.statusTimeoutSec * 10U; waited++) {
-            int32_t status = -1;
-            ret = api.HcommChannelGetStatus(channels.data(), opt.channels, &status);
+            ret = api.HcommChannelGetStatus(channels.data(), opt.channels, chStatus.data());
             if (ret != 0) {
                 printf("[POC][ERROR] HcommChannelGetStatus ret=%d\n", ret);
                 break;
             }
-            if (status == 0) {
+            uint32_t notReady = opt.channels;  // 首个未就绪通道下标；等于 channels 表示全部就绪
+            for (uint32_t c = 0; c < opt.channels; c++) {
+                if (chStatus[c] != 0) {
+                    notReady = c;
+                    break;
+                }
+            }
+            if (notReady == opt.channels) {
                 ready = true;
                 break;
             }
             if (waited % 20U == 0U) {
-                printf("[POC] channel status=%d (not ready yet) ...\n", status);
+                printf("[POC] channel[%u/%u] status=%d (not ready yet) ...\n", notReady, opt.channels,
+                       chStatus[notReady]);
             }
             usleep(100 * 1000);
         }

@@ -131,7 +131,10 @@ struct PocDynApi {
     HcommResult (*HcommMemExport)(EndpointHandle, HcommMemHandle, void **, uint32_t *);
     HcommResult (*HcommMemImport)(EndpointHandle, const void *, uint32_t, CommMem *);
     HcommResult (*HcommMemUnimport)(EndpointHandle, const void *, uint32_t);
+    // 出参为 channelNum 长度的 ChannelHandle 数组（本 PoC 调用点已按数组传递）
     HcommResult (*HcommChannelCreate)(EndpointHandle, CommEngine, HcommChannelDesc *, uint32_t, ChannelHandle *);
+    // 末参 statusList 是 listNum 长度的逐通道状态数组出参（勿传单个标量地址，
+    // 通道数较大时会越界写砸调用方栈帧——dlsym 指针 typedef 编译期查不出此误用）
     HcommResult (*HcommChannelGetStatus)(const ChannelHandle *, uint32_t, int32_t *);
     HcommResult (*HcommChannelDestroy)(const ChannelHandle *, uint32_t);
 

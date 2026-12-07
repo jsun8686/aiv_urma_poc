@@ -104,8 +104,25 @@ read 路径（client AIV 内核从 server 拉）：
 
 单次 launch 的计时窗口（下发 + sync）含固定 host 开销（LAZY_LOAD 首次物化/下发调度，实测 ~1.8 ms），
 kernel 越短占比越大：早期 log.txt 三组递减 size 的数据曾据此误读出 731/591/287 MHz "伪降频"
-与带宽骤降（10.9→8.7→3.6 GB/s）；按周期数据拟合，GetSystemCycle 实为 ~1 GHz 固定计数器，
-剔除开销后三次 kernel 内带宽本约 14.9/14.8/12.6 GB/s。摸稳态数据改用 warmup + repeats：
+与带宽骤降（10.9→8.7→3.6 GB/s）；按周期数据拟合，GetSystemCycle 实为 ~1 GHz 固定计数器。
+注意：仅剔除 host 开销算出的 ~14.9/14.8/12.6 GB/s 仍是**冷态 kernel** 值——硬件/URMA 管线自身
+另有 ~1.85x 冷启动惩罚（drain 523→285 cyc/WQE，append 的 ~313 us 固定暖机归零、只剩
+37.6 cyc/WQE 边际），单发冷口径整体低估稳态 ~2.5x。A5 真机复测（`--warmup 3 --repeats 5`，
+8 通道 × 1152B/WQE）稳态结论：
+
+| size | implied clock | steady | per-iter host 开销 | 聚合 bw |
+|---|---|---|---|---|
+| 9437184 | 986 MHz | 2746.4 us | 39.0 us (1.4%) | 27.5 GB/s |
+| 4718592 | 982 MHz | 1380.6 us | 24.2 us (1.8%) | 27.3 GB/s |
+| 1179648 | 969 MHz | 349.4 us | 10.8 us (3.1%) | 27.0 GB/s |
+
+- 每核每 WQE 总成本 ~330.7 cyc（@1GHz ≈ 0.33 us）与 size 无关，drain 占 86%——1152B 小 WQE 下
+  瓶颈是 per-WQE 固定完成开销而非链路带宽，摸链路上限需加大 `--chunk` 扫描（64KB/256KB/1MB）；
+- cores 4–7 的 append 系统性慢 ~13%（41 vs 36 ns/WQE，跨 run 一致）：通道/核放置存在固定不对称；
+- 严格 size 对照建议每轮重启 server（本轮 run2 复用了 run1 的 9MB 注册窗口，client 只读前 4.5MB，
+  读少于注册无害，但口径不严格）。
+
+摸稳态数据改用 warmup + repeats：
 
 ```bash
 # server 侧同 read 路径；client 侧：
@@ -113,7 +130,7 @@ kernel 越短占比越大：早期 log.txt 三组递减 size 的数据曾据此�
     --channels 8 --api batch --chunk 1152 --size 9437184 --warmup 3 --repeats 20
 ```
 
-- `--warmup K`：计时段前丢弃的 K 次连发（末尾一次 sync），吸收首次物化/调度/内核内冷启动；
+- `--warmup K`：计时段前丢弃的 K 次连发（末尾一次 sync），吸收首次物化/调度/内核/硬件管线冷启动；
 - `--repeats N`：计时段内同一内核连发 N 次 + 末尾一次 sync，稳态耗时 = wall/N，`bw = N×agg/wall`；
   `implied clock` 标定分母改为 wall/N，收敛于计数器真实频率而非伪降频；
 - 阶段耗时表取最后一遍回放的内核计数；数据校验仍在计时段之后仅做一次（不污染统计）。
@@ -159,6 +176,7 @@ kernel 越短占比越大：早期 log.txt 三组递减 size 的数据曾据此�
 | `aclrtBinaryGetFunction(xxx) ret=107000` | fatbin 中没有该名字的 GLOBAL FUNC 符号：`readelf -sW build/poc/poc_hcomm_kernel.o \| grep poc_hcomm`，若符号带 `_0/_1` 后缀说明误用了 ascendc_library 的中间产物而非本方案的 fatbin |
 | `HcommEndpointCreate ret!=0` | EID/协议与组网不符：核对 rootinfo 中 EID 归属、两机是否 UB_CTP 互联（PoC 不覆盖 UB_RTP/超节点 PC16 组网） |
 | `channel not ready` | 看 hcomm 日志（`ASCEND_GLOBAL_LOG_LEVEL=0` 前置运行）；核对两端 `--hcomm-port` 一致、server 侧端口可达；`channelName` 两端一致 |
+| `--channels` 较大（如 48）时 `channel READY` 后立即段错误 | 真因：`HcommChannelGetStatus` 第三参 `statusList` 是 **listNum 长度的逐通道状态数组出参**（`include/hcomm/hcomm_res.h`），轮询处误传单个栈标量地址——hcomm 按 48 通道写 192 B 砸烂调用方栈帧（8 通道仅溢出 28 B 侥幸存活，属潜伏误用）。修法：传足额 `int32_t[channels]` 缓冲，且 READY 判定须**所有**通道 status==0 而非仅第 0 条。dlsym 指针 typedef 编译期查不出"数组出参传标量"，MemFabric 平移时须人工核对每个出参的数组语义 |
 | `kernel status=0x1xxx` | 低 12 位为内核内错误码段：0x1xx=Init 失败、0x2xx=WriteNbi/ReadNbi 失败（含偏移信息）、0x3xx=Commit 失败、0x4xx=Drain 失败/超时 |
 | `kernel done ..., status=0` | **根因已结案（见下行）**：AIV 核内裸指针标量 GM store 对 host D2H 不可见，kernel 其实执行了但写回读不到。内核按阶段经 UB+DataCopy 回写非 0 标记（0xE1=已入内核、0xE2=Init 成功、0xE3=Nbi 全部入队、0xE4=Commit 成功），host 日志会直接打印阶段解码 |
 | write 校验 FAIL | 降低 `--size/--chunk` 复测；对照 `--verify read` 是否同样失败以区分方向性问题；**先 `npu-smi` 确认两卡空闲**——卡被他者占用时 Commit/Drain 可能返回失败（如 0x3ff），属环境噪声而非链路故障 |
