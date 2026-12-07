@@ -96,9 +96,28 @@ read 路径（client AIV 内核从 server 拉）：
 
 ```
 [POC] channel READY
-[POC] kernel done in <N> us, status=1
+[POC] kernel done in <N> us (repeats=<R>, steady=<N/R> us/iter), agg=<bytes> bytes, bw=<B> GB/s, cores=<C> all OK
 [POC][RESULT][PASS] write path verified (1048576 bytes)
 ```
+
+## 实验统计模式（稳态带宽）
+
+单次 launch 的计时窗口（下发 + sync）含固定 host 开销（LAZY_LOAD 首次物化/下发调度，实测 ~1.8 ms），
+kernel 越短占比越大：早期 log.txt 三组递减 size 的数据曾据此误读出 731/591/287 MHz "伪降频"
+与带宽骤降（10.9→8.7→3.6 GB/s）；按周期数据拟合，GetSystemCycle 实为 ~1 GHz 固定计数器，
+剔除开销后三次 kernel 内带宽本约 14.9/14.8/12.6 GB/s。摸稳态数据改用 warmup + repeats：
+
+```bash
+# server 侧同 read 路径；client 侧：
+./build/poc/poc_aiv_urma --role client --peer-ip <serverA_ip> --verify read --device 2 \
+    --channels 8 --api batch --chunk 1152 --size 9437184 --warmup 3 --repeats 20
+```
+
+- `--warmup K`：计时段前丢弃的 K 次连发（末尾一次 sync），吸收首次物化/调度/内核内冷启动；
+- `--repeats N`：计时段内同一内核连发 N 次 + 末尾一次 sync，稳态耗时 = wall/N，`bw = N×agg/wall`；
+  `implied clock` 标定分母改为 wall/N，收敛于计数器真实频率而非伪降频；
+- 阶段耗时表取最后一遍回放的内核计数；数据校验仍在计时段之后仅做一次（不污染统计）。
+- `--warmup 0 --repeats 1`（默认）退化为原有单次冷启动行为。
 
 ## 关键实现说明（与调研结论的对应）
 

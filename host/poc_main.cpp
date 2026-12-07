@@ -58,6 +58,8 @@ struct PocOptions {
     uint32_t channels = 1;                  // 通道数 = AIV 核数（blockDim），每核独立通道
     std::string api = "batch";              // classic | batch：单/多通道经典路径 or 批量接口路径
     uint32_t commitWqe = 32;                // batch 路径每多少次 Nbi 追加做一次 BatchCommit（1..32）
+    uint32_t repeats = 1;                   // 实验统计：计时段内同一内核连发次数（末尾一次 sync，稳态值=wall/N）
+    uint32_t warmup = 0;                    // 实验统计：计时段前丢弃的热身下发次数（吸收首次物化/调度/内核冷启动）
 };
 
 void Usage(const char *bin)
@@ -77,7 +79,9 @@ void Usage(const char *bin)
            "  --channels N        channel count = AIV blockDim (default 1, each core one channel)\n"
            "  --api classic|batch batch: MakeBatchHandle/BatchCommit/Drain(handle) (default);\n"
            "                      classic: Nbi<false> + Commit + Drain\n"
-           "  --commit-wqe N      WQEs per BatchCommit in batch mode, 1..32 (default 32)\n",
+           "  --commit-wqe N      WQEs per BatchCommit in batch mode, 1..32 (default 32)\n"
+           "  --warmup N          discarded warm-up launches before timing (default 0)\n"
+           "  --repeats N         back-to-back timed launches, single sync at end (default 1)\n",
            bin, POC_DEFAULT_OOB_PORT, (unsigned long long)POC_DEFAULT_BUF_SIZE,
            (unsigned long long)POC_DEFAULT_CHUNK, POC_DEFAULT_HCOMM_PORT, 120U);
 }
@@ -123,6 +127,10 @@ int ParseArgs(int argc, char **argv, PocOptions &opt)
             opt.api = next("--api");
         } else if (k == "--commit-wqe") {
             opt.commitWqe = static_cast<uint32_t>(atoi(next("--commit-wqe")));
+        } else if (k == "--warmup") {
+            opt.warmup = static_cast<uint32_t>(atoi(next("--warmup")));
+        } else if (k == "--repeats") {
+            opt.repeats = static_cast<uint32_t>(atoi(next("--repeats")));
         } else if (k == "--help" || k == "-h") {
             Usage(argv[0]);
             exit(0);
@@ -166,6 +174,14 @@ int ParseArgs(int argc, char **argv, PocOptions &opt)
                    (unsigned long long)0xFFFFFFFFULL);
             return -1;
         }
+    }
+    if (opt.repeats == 0 || opt.repeats > 100000) {
+        printf("[POC][ERROR] --repeats must be in 1..100000\n");
+        return -1;
+    }
+    if (opt.warmup > 10000) {
+        printf("[POC][ERROR] --warmup must be in 0..10000\n");
+        return -1;
     }
     return 0;
 }
@@ -742,18 +758,56 @@ int main(int argc, char **argv)
                 break;
             }
 
-            const uint64_t t0 = PocNowUs();
-            ret = LaunchPocKernel(api, func, blockDim, stream, kargs, sizeof(uint64_t) * (useMc ? 9 : 7));
-            if (ret != 0) {
-                printf("[POC][ERROR] aclrtLaunchKernelWithHostArgs(%s) ret=%d\n", funcName, ret);
+            // ── 实验统计模式：warmup 丢弃段 + repeats 连发计时段 ──
+            // 单次 launch 无法摊销固定开销（LAZY_LOAD 首次物化/下发调度/内核内冷启动），
+            // warmup 段专门吸收首次成本；计时段 N 次连发 + 末尾一次 sync，把 per-launch
+            // host 开销摊薄到 enqueue 级，稳态值 = wall/N。warmup=0 且 repeats=1 即旧行为。
+            const size_t argsSize = sizeof(uint64_t) * (useMc ? 9 : 7);
+            bool launchFailed = false;
+            for (uint32_t i = 0; i < opt.warmup; i++) {
+                ret = LaunchPocKernel(api, func, blockDim, stream, kargs, argsSize);
+                if (ret != 0) {
+                    printf("[POC][ERROR] aclrtLaunchKernelWithHostArgs(%s) ret=%d (warmup %u/%u)\n", funcName, ret,
+                           i + 1, opt.warmup);
+                    launchFailed = true;
+                    break;
+                }
+            }
+            if (!launchFailed && opt.warmup > 0) {
+                ret = api.aclrtSynchronizeStream(stream);
+                if (ret != 0) {
+                    printf("[POC][ERROR] warmup SynchronizeStream ret=%d\n", ret);
+                    launchFailed = true;
+                }
+            }
+            if (launchFailed) {
                 if (opt.verify == "read") {
                     (void)NotifyReadResult(oobFd, false);
                 }
                 break;
             }
-            ret = api.aclrtSynchronizeStream(stream);
-            if (ret != 0) {
-                printf("[POC][ERROR] SynchronizeStream ret=%d\n", ret);
+            if (opt.warmup > 0) {
+                printf("[POC] warmup %u launch(es) done (discarded)\n", opt.warmup);
+            }
+
+            const uint64_t t0 = PocNowUs();
+            for (uint32_t i = 0; i < opt.repeats; i++) {
+                ret = LaunchPocKernel(api, func, blockDim, stream, kargs, argsSize);
+                if (ret != 0) {
+                    printf("[POC][ERROR] aclrtLaunchKernelWithHostArgs(%s) ret=%d (timed %u/%u)\n", funcName, ret,
+                           i + 1, opt.repeats);
+                    launchFailed = true;
+                    break;
+                }
+            }
+            if (!launchFailed) {
+                ret = api.aclrtSynchronizeStream(stream);
+                if (ret != 0) {
+                    printf("[POC][ERROR] SynchronizeStream ret=%d\n", ret);
+                    launchFailed = true;
+                }
+            }
+            if (launchFailed) {
                 if (opt.verify == "read") {
                     (void)NotifyReadResult(oobFd, false);
                 }
@@ -778,21 +832,26 @@ int main(int argc, char **argv)
                     break;
                 }
             }
-            printf("[POC] kernel done in %llu us, agg=%llu bytes, bw=%.1f GB/s, cores=%u%s\n",
-                   (unsigned long long)(t1 - t0),
-                   (unsigned long long)opt.size * blockDim,
-                   (t1 > t0) ? (static_cast<double>(opt.size) * blockDim / (t1 - t0) / 1000.0) : 0.0,
+            const uint64_t wallUs = t1 - t0;
+            const double steadyUs = static_cast<double>(wallUs) / opt.repeats;  // repeats >= 1，解析处已保证
+            const uint64_t aggBytes = opt.size * blockDim * static_cast<uint64_t>(opt.repeats);
+            printf("[POC] kernel done in %llu us (repeats=%u, steady=%.1f us/iter), agg=%llu bytes, bw=%.1f GB/s, "
+                   "cores=%u%s\n",
+                   (unsigned long long)wallUs, opt.repeats, steadyUs, (unsigned long long)aggBytes,
+                   (wallUs > 0) ? (static_cast<double>(aggBytes) / wallUs / 1000.0) : 0.0,
                    blockDim, (badCore == blockDim) ? " all OK" : "");
             if (useMc) {
-                // 阶段耗时统计：kernel 每核回写 word[1..6]=total/init/append/commit/drain 周期数与 wqe 数，
-                // 按平均 total cycles 对 wall time 标定核频（cycles/us = MHz），折算各阶段 us
+                // 阶段耗时统计：kernel 每核回写 word[1..6]=total/init/append/commit/drain 周期数与 wqe 数
+                // （连发模式下为最后一遍回放的计数），标定分母用稳态单次耗时（wall/repeats）
                 uint64_t totCyc = 0;
                 for (uint32_t c = 0; c < blockDim; c++) {
                     totCyc += statusSlots[c * 8 + 1];
                 }
+                // 连发摊薄 host 开销后，该标定收敛于 GetSystemCycle 计数器真实频率
+                // （log.txt 三组数据拟合 ~1 GHz 固定计数器），不再把固定开销误读成降频
                 const double impliedMhz =
-                    (t1 > t0 && totCyc > 0)
-                        ? static_cast<double>(totCyc) / static_cast<double>(blockDim) / static_cast<double>(t1 - t0)
+                    (wallUs > 0 && totCyc > 0)
+                        ? static_cast<double>(totCyc) / static_cast<double>(blockDim) / steadyUs
                         : 1.0;  // 无有效计数时退化为 1.0 防除零，数值仅作占位
                 const double mhz = impliedMhz > 0.0 ? impliedMhz : 1.0;
                 printf("[POC] phase timing (implied core clock %.0f MHz; cells are cycles/us):\n", impliedMhz);
