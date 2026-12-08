@@ -121,6 +121,14 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
         // MTE3 读 UB 完成 -> 后续阶段硬同步：清零已执行完毕，才允许构建/提交 WQE
         SetFlag<HardEvent::MTE3_S>(1);
         WaitFlag<HardEvent::MTE3_S>(1);
+        // 数据 cache 失效：MTE3 清零把 slice 的 L2 行打成脏零，而 URMA 引擎写 GM 不失效
+        // AIV 的 L2——陈旧脏零行会遮蔽数据（verify volatile 读出 0）。此刻所有脏行内容
+        // =零，clean 回写无害（GM 本来就是零）；失效后 URMA 数据落 GM 不再被遮蔽，
+        // verify 读 L2 miss 从 GM 取真数据。时机唯一安全点：只能在 zero 之后——若在
+        // verify 前对脏零行 clean，回写的零会覆盖已落盘的 URMA 数据
+#if defined(__DAV_C310__)
+        dci();
+#endif
         cZero = AscendC::GetSystemCycle() - tZero0;
     }
 

@@ -281,6 +281,39 @@ int CheckBuffer(PocDynApi &api, void *devBuf, uint64_t size, uint64_t salt, size
     return 0;
 }
 
+// verify 失败取证（read 模式）：D2H 全量 buffer，按段统计非零字数——段全零 = GM 无数据
+// （引擎未执行/WQE 被跳过）；段有 pattern = GM 有数据而 AIV 读不到（L2 遮蔽）
+void PocVerifyForensics(PocDynApi &api, const PocOptions &opt, void *devBuf)
+{
+    std::vector<uint64_t> host(opt.size / sizeof(uint64_t) + 1, 0);
+    if (api.aclrtMemcpy(host.data(), host.size() * sizeof(uint64_t), devBuf, opt.size, 2 /*D2H*/) != 0) {
+        printf("[POC][WARN] verify-fail forensics D2H failed\n");
+        return;
+    }
+    const size_t words = opt.size / sizeof(uint64_t);
+    const uint32_t segNum = (words < 16) ? static_cast<uint32_t>(words) : 16;
+    const size_t segWords = words / segNum;
+    printf("[POC] verify-fail forensics (host D2H, %u segments, nonzero/total words per segment):\n", segNum);
+    for (uint32_t s = 0; s < segNum; s++) {
+        const size_t begin = s * segWords;
+        const size_t end = (s + 1 == segNum) ? words : begin + segWords;
+        size_t nz = 0;
+        for (size_t i = begin; i < end; i++) {
+            if (host[i] != 0) {
+                nz++;
+            }
+        }
+        printf("[POC]   seg %2u [word %zu..%zu): %zu/%zu\n", s, begin, end, nz, end - begin);
+    }
+    for (size_t i = 0; i < words; i++) {
+        if (host[i] != 0) {
+            printf("[POC]   first nonzero word %zu: 0x%016llx\n", i, (unsigned long long)host[i]);
+            return;
+        }
+    }
+    printf("[POC]   buffer is all zero (no data reached GM at all)\n");
+}
+
 // read 模式的完成握手：client 完成 ReadNbi/Drain/校验后通知 server，server 才能释放内存与通道
 int NotifyReadResult(int fd, bool success)
 {
@@ -1096,6 +1129,10 @@ int main(int argc, char **argv)
 
             PocRunStats stats;
             if (RunRounds(api, opt, func, devBuf, statusBuf, stream, oobFd, plan, stats) != 0) {
+                if (opt.verifyData) {
+                    // 失败取证：D2H 判"GM 有数据而 AIV 读不到（L2 遮蔽）"vs"GM 全零（未执行）"
+                    PocVerifyForensics(api, opt, devBuf);
+                }
                 break;  // 失败已打印；read 模式已在 RunRounds 内通知 server
             }
             PrintRunStats(opt, plan, stats, useMc);
