@@ -37,6 +37,29 @@ constexpr uint64_t POC_STAGE_INIT_OK = 0xE2;    // Hcomm Init 成功
 constexpr uint64_t POC_STAGE_QUEUE_OK = 0xE3;   // 分块 WriteNbi/ReadNbi 全部入队
 constexpr uint64_t POC_STAGE_COMMIT_OK = 0xE4;  // Commit 成功（Drain 前）
 
+// poc_hcomm_mc（多通道内核）下传参数（br_develop_910：classic 路径——CANN 9.1.0 无批量接口）
+struct PocMcKernelArgs {
+    uint64_t channel;     // 本核绑定的 ChannelHandle（host 经 GM channelTbl 按下标下发）
+    uint64_t localBase;   // 本核搬运基址-本地（GM bufTbl[2*core]，各核 slice 互不重叠）
+    uint64_t remoteBase;  // 本核搬运基址-对端（GM bufTbl[2*core+1]；read=远端源，write=远端目的）
+    uint64_t size;        // 单核搬运总字节数（= size/channels，按核均分）
+    uint64_t chunkSize;   // 每次 WriteNbi/ReadNbi 的分块字节数
+    uint64_t isRead;      // 1=对端->本地（ReadNbi），0=本地->对端（WriteNbi）
+    uint64_t statusAddr;  // 本核状态槽基址（host 分配 channels*128B，每核 128B 槽）
+    uint64_t salt;        // 数据校验盐：0=关闭校验；非 0 时启用内核内清零 + Drain 后读回校验
+};
+
+// --verify-data（数据一致性校验）模式共用常量
+constexpr uint64_t POC_PATTERN_K = 0x9E3779B97F4A7C15ULL;  // FillPattern 乘子（host/内核共用）
+constexpr uint32_t POC_MC_VERIFY_SAMPLES = 16;             // 每核 slice 的读回采样点数
+constexpr uint64_t POC_MC_VERIFY_TIMEOUT_CYC = 500000000ULL;  // 采样轮询超时（计数器 ~1GHz，约 500ms）
+constexpr uint32_t POC_MC_ZERO_BLOCK = 32 * 1024;  // 内核内全量清零：单次 DataCopy(UB->GM) 分块 32KB
+
+// 状态槽（每核一页 128B = 16 x u64，host 按 blockDim*128B 分配）：
+//   word[0]=状态/阶段标记  [1]=total [2]=init [3]=append [4]=commit [5]=drain [6]=wqe 数
+//   [7]=verify 等待周期    [8]=zero(内核内清零) 周期  [9]=verify 失败取证（首个不匹配点实际值）
+//   [10..15] 预留
+
 // 默认参数
 constexpr uint64_t POC_DEFAULT_BUF_SIZE = 1ULL << 20;  // 1MB
 constexpr uint64_t POC_DEFAULT_CHUNK = 64ULL << 10;    // 64KB

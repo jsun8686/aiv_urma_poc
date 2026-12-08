@@ -4,8 +4,8 @@
 # ----------------------------------------------------------------------------------------------------------
 # 方案 B：CANN 官方"非混合编程"路径（对齐官方 AddKernelInvocationAcl 样例）
 #   - kernel：ascendc_fatbin_library 经 bisheng 编译为独立算子二进制（正式产物，
-#     符号保留原始名 poc_hcomm_write/poc_hcomm_read；不像 ascendc_library auto-gen
-#     那样被改写成 <name>_0/_1——旧路径 aclrtBinaryGetFunction 107000 的根因）
+#     符号保留原始名 poc_hcomm_write/poc_hcomm_read/poc_hcomm_mc；不像 ascendc_library
+#     auto-gen 那样被改写成 <name>_0/_1——旧路径 aclrtBinaryGetFunction 107000 的根因）
 #   - host：纯 C++ 可执行，dlopen/dlsym libascendcl 后
 #     aclrtCreateBinary -> aclrtBinaryLoad -> aclrtBinaryGetFunction(原名)
 #     -> aclrtLaunchKernelWithHostArgs（attr 带 ACL_RT_ENGINE_TYPE_AIV）
@@ -79,6 +79,7 @@ message(STATUS "poc: ASC_DEVKIT_ROOT = ${ASC_DEVKIT_ROOT}")
 ascendc_fatbin_library(poc_hcomm_kernel
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/poc_hcomm_write.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/kernel/poc_hcomm_read.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernel/poc_hcomm_mc.cpp
 )
 if(COMMAND ascendc_include_directories)
     # 注意签名：ascendc_include_directories(<target> <scope> <dirs...>)，

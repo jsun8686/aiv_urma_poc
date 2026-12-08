@@ -69,7 +69,7 @@ cd aiv_urma_poc
 
 ```bash
 readelf -sW build/poc/poc_hcomm_kernel.o | grep poc_hcomm
-# 期望：FUNC GLOBAL DEFAULT poc_hcomm_write / poc_hcomm_read
+# 期望：FUNC GLOBAL DEFAULT poc_hcomm_write / poc_hcomm_read / poc_hcomm_mc
 ```
 
 ## 运行
@@ -96,8 +96,57 @@ read 路径（client AIV 内核从 server 拉）：
 
 ```
 [POC] channel READY
-[POC] kernel done in <N> us, status=1
-[POC][RESULT][PASS] write path verified (1048576 bytes)
+[POC] round X/N (...): total/zero/append/commit/drain/verify/wqe cyc ...（--verify-data 逐轮 phase，见下节）
+[POC] kernel done in <N> us (repeats=<R>, steady avg=<a>/min=<m>/max=<x> us/iter), agg=<bytes> bytes, bw=<B> GB/s, cores=<C> all OK
+[POC][RESULT][PASS] read path verified (<bytes> bytes, data-consistency mode)
+```
+
+## 实验口径与数据校验（--channels / --warmup / --repeats / --verify-data）
+
+**统一模型**：两端各申请一整段 `--size` buffer（1 次 malloc + 1 次 MemReg），**按核均分**
+`perCore = size/channels`——**各 channel 的搬运 slice 互不重叠**（`--size` 需整除
+`--channels` 且 perCore >= 8，入参即检查；布局与是否校验无关）。多通道（`--channels > 1`）
+或校验模式统一走 `poc_hcomm_mc` 内核（blockDim=通道数，每核绑定一条独立通道，搬运基址
+经 GM bufTbl 交错下发 `[2c]=local+c*perCore / [2c+1]=remote+c*perCore`）；单通道无校验
+保留老 `poc_hcomm_write/read` 内核基线（布局恒等：1 片 = 整块）。
+
+- `--warmup K`：丢弃的热身轮，吸收 LAZY_LOAD 首次物化/下发调度/内核/硬件管线冷启动；
+- `--repeats N`：计时轮数——**非校验**：连发（计时段首 t0、段末一次 sync，稳态=wall/N，
+  per-launch host 开销摊薄）；**校验**：逐轮 [清零→下发→sync→读状态]，steady 按
+  min/avg/max 报告；
+- `agg = size × repeats`：**唯一数据流量**（每字节每轮恰好读一次，各核 slice 不重叠）；
+- 逐轮 phase 打印 `round X/N: total/zero/append/commit/drain/verify/wqe cyc`（所有模式
+  **默认输出**：校验模式=严格逐轮；连发=仅最近一次 launch 的内核——各轮共享状态槽）。
+
+**--verify-data**（仅 `--verify read`；perCore=size/channels 需为 32 的倍数——内核清零走
+MTE3 DataCopy 最小粒度 32B；server 侧零改动，单 buffer 一次预填逐轮复用）：
+
+- **内核内全量清零**（替代 host memset）：每轮 Init 后、WQE 构建前，内核以 32KB 分块
+  DataCopy(UB→GM, MTE3) 清零本核 slice，fence 后才提交 WQE——"清零先于数据落盘"的次序
+  在内核内闭环（host aclrtMemset 的跨引擎次序未被 fence，不可作为新鲜性依据）；
+  清零周期写 word[8]（phase 表 `zero` 列）；
+- **内核读回校验**：Drain 后每核对本地 slice 均匀采 16 点 volatile GM 轮询读回，期望值
+  `(wordIdx×K)^salt`（与 host FillPattern 同式），全部命中才算数据到达；等待周期写
+  word[7]（`verify` 列），超时（~500ms）报 `0x9xx`（逐轮逐核定位），失败时首个不匹配点
+  实际值写 word[9]——host 失败路径打印取证值（全 0=数据没来/被清零；旧 pattern=陈旧；
+  其他=数据损坏）；
+- 逐轮打印 `iter i/N: wall / verify-wait`；计时段之后 host 全量比对兜底。
+
+| 判读 | 结论 |
+|---|---|
+| verify≈0 且 PASS | Drain 返回时数据已落 → steady 即真实数据带宽 |
+| verify 大但最终命中 | **CQE 完成不含数据落盘**：真带宽 ≈ size/(drain+verify) |
+| 超时 fail `0x9xx` | 数据未到达 → 控制面/引擎问题，升级 CANN/hcomm 排查 |
+
+**CANN 9.1.0 约束（br_develop_910 分支）**：classic 路径 only——`Nbi<false>` 攒 WQE +
+一次 `Commit` + `Drain`，无 hcomm 批量接口（MakeBatchHandle/BatchCommit，9.1.0 的
+hcomm.h 未提供）；`hcomm.h` 不随 CANN 9.1.0 包发布，构建依赖独立 asc-devkit
+（`~/asc-devkit` 或 `-DASC_DEVKIT_ROOT=<path>`，见前置条件 3）。
+
+```bash
+# 多轮数据校验（read 路径，client 从 server 拉取；server 侧命令与既往相同）：
+./build/poc/poc_aiv_urma --role client --peer-ip <serverA_ip> --verify read --device 2 \
+    --channels 8 --chunk 65536 --size 67108864 --warmup 3 --repeats 5 --verify-data
 ```
 
 ## 关键实现说明（与调研结论的对应）
@@ -140,10 +189,12 @@ read 路径（client AIV 内核从 server 拉）：
 | `aclrtBinaryGetFunction(xxx) ret=107000` | fatbin 中没有该名字的 GLOBAL FUNC 符号：`readelf -sW build/poc/poc_hcomm_kernel.o \| grep poc_hcomm`，若符号带 `_0/_1` 后缀说明误用了 ascendc_library 的中间产物而非本方案的 fatbin |
 | `HcommEndpointCreate ret!=0` | EID/协议与组网不符：核对 rootinfo 中 EID 归属、两机是否 UB_CTP 互联（PoC 不覆盖 UB_RTP/超节点 PC16 组网） |
 | `channel not ready` | 看 hcomm 日志（`ASCEND_GLOBAL_LOG_LEVEL=0` 前置运行）；核对两端 `--hcomm-port` 一致、server 侧端口可达；`channelName` 两端一致 |
-| `kernel status=0x1xxx` | 低 12 位为内核内错误码段：0x1xx=Init 失败、0x2xx=WriteNbi/ReadNbi 失败（含偏移信息）、0x3xx=Commit 失败、0x4xx=Drain 失败/超时 |
+| `kernel status=0x1xxx` | 低 12 位为内核内错误码段：0x1xx=Init 失败、0x2xx=WriteNbi/ReadNbi 失败（含偏移信息）、0x3xx=Commit 失败、0x4xx=Drain 失败/超时；**0x9xx=verify 读回校验失败**（数据未按期到达/不匹配，内嵌码=首个不匹配采样点序号，word[9] 带实际值取证——全 0=数据没来，旧 pattern=陈旧，其他=损坏） |
+| `--channels` 较大（如 48）时 `channel READY` 后立即段错误 | 真因：`HcommChannelGetStatus` 第三参 `statusList` 是 **listNum 长度的逐通道状态数组出参**（`include/hcomm/hcomm_res.h`），轮询处误传单个栈标量地址——hcomm 按 48 通道写 192 B 砸烂调用方栈帧（8 通道仅溢出 28 B 侥幸存活，属潜伏误用）。修法：传足额 `int32_t[channels]` 缓冲，且 READY 判定须**所有**通道 status==0 而非仅第 0 条（本分支已按此实现）。dlsym 指针 typedef 编译期查不出"数组出参传标量"，MemFabric 平移时须人工核对每个出参的数组语义 |
 | `kernel done ..., status=0` | **根因已结案（见下行）**：AIV 核内裸指针标量 GM store 对 host D2H 不可见，kernel 其实执行了但写回读不到。内核按阶段经 UB+DataCopy 回写非 0 标记（0xE1=已入内核、0xE2=Init 成功、0xE3=Nbi 全部入队、0xE4=Commit 成功），host 日志会直接打印阶段解码 |
 | write 校验 FAIL | 降低 `--size/--chunk` 复测；对照 `--verify read` 是否同样失败以区分方向性问题；**先 `npu-smi` 确认两卡空闲**——卡被他者占用时 Commit/Drain 可能返回失败（如 0x3ff），属环境噪声而非链路故障 |
-| kernel 注册成功但完全不执行（阶段标记全 0） | **已结案（A5 实测，WRITE/READ 三配置回归全 PASS）**：真根因是 **AIV 核内裸指针标量 GM store（`*(volatile uint64_t*)addr = v`）对 host D2H 恒不可见**——任务实际正常下发并完成（slog：LoadArgsWithCopy 成功、SQE 下发 drvRet=0、task completed），但 host 永远读不到写回值，追加 c310 收尾 `pipe_barrier/dsb/dci` 也不能使其可见（实验证伪）。**修法：状态统一走 UB 镜像 + `DataCopy` UB→GM（MTE3）写回**——与官方 fatbin 样例 `6_memory_loaded_vector_add` 的唯一写回路径一致（同机实测 PASS）；DataCopy 最小粒度 32B，故状态页 64B 整页刷出，标量写 UB 与 MTE3 读 UB 之间需 `SetFlag/WaitFlag<HardEvent::S_MTE3>` 硬同步。排查中实验排除的因素：argsSize 尾槽口径、launch attrs、加载路径（file-lazy / mem-eager 均可）。kernel 参数拍平为标量仍保留（bisheng 会把 by-value 结构体降级为指针传递，拍平后 `__CCE_KernelArgSize` NOTE 与 hostArgs 口径一致） |
+| kernel 注册成功但完全不执行（阶段标记全 0） | **已结案（A5 实测，WRITE/READ 三配置回归全 PASS）**：真根因是 **AIV 核内裸指针标量 GM store（`*(volatile uint64_t*)addr = v`）对 host D2H 恒不可见**——任务实际正常下发并完成（slog：LoadArgsWithCopy 成功、SQE 下发 drvRet=0、task completed），但 host 永远读不到写回值，追加 c310 收尾 `pipe_barrier/dsb/dci` 也不能使其可见（实验证伪）。**修法：状态统一走 UB 镜像 + `DataCopy` UB→GM（MTE3）写回**——与官方 fatbin 样例 `6_memory_loaded_vector_add` 的唯一写回路径一致（同机实测 PASS）；DataCopy 最小粒度 32B，故状态页 128B（16 words，含 phase 统计与取证）
+整页刷出，标量写 UB 与 MTE3 读 UB 之间需 `SetFlag/WaitFlag<HardEvent::S_MTE3>` 硬同步。排查中实验排除的因素：argsSize 尾槽口径、launch attrs、加载路径（file-lazy / mem-eager 均可）。kernel 参数拍平为标量仍保留（bisheng 会把 by-value 结构体降级为指针传递，拍平后 `__CCE_KernelArgSize` NOTE 与 hostArgs 口径一致） |
 | 单 WQE 长度上限 | URMA 协议上限**严格小于 256 MiB**（hicann/ops-transformer 生产代码：`256MiB-512` 分块，512B 对齐）；A5 实测单 WQE 1MB 直接通过。历史上一次"1MB Commit 失败 0x3ff"为卡被占用的环境性失败，与长度无关 |
 
 ## 与 MemFabric 阶段 1 的衔接

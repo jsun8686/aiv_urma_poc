@@ -29,11 +29,12 @@ constexpr uint32_t POC_HCOMM_WS_SIZE = 512;  // HCOMM_URMA_TMP_BUF_SIZE，32 字
 
 // 状态页写回：AIV 核内裸指针标量 GM store 对 host 不可见（950 平台约束），状态统一经
 // UB 镜像 + DataCopy（MTE3）写回 GM——与官方算子的标准写回路径一致。DataCopy 最小粒度
-// 32B，故状态页 64B（8 x u64）整页镜像在 UB，每次更新整页刷出，标量写 UB 与 MTE3 之间
-// 以 SetFlag/WaitFlag 硬同步。
+// 32B，故状态页 128B（16 x u64：word[0]=状态 [1..9]=total/init/append/commit/drain/wqe/
+// verify/zero/取证，布局见 poc_common.h 尾注）整页镜像在 UB，每次更新整页刷出，
+// 标量写 UB 与 MTE3 之间以 SetFlag/WaitFlag 硬同步。
 struct PocStatusWriter {
     TPipe pipe;                     // 与传输 workspace 共用一个 TPipe（AscendC 惯例单 pipe）
-    TBuf<TPosition::VECOUT> buf;    // 64B 状态页镜像
+    TBuf<TPosition::VECOUT> buf;    // 128B 状态页镜像
     LocalTensor<uint64_t> ub;
     uint64_t gmAddr = 0;
 };
@@ -44,9 +45,9 @@ static inline __aicore__ void PocStatusInit(PocStatusWriter &w, uint64_t statusA
     if (statusAddr == 0) {
         return;
     }
-    w.pipe.InitBuffer(w.buf, 64);
+    w.pipe.InitBuffer(w.buf, 128);
     w.ub = w.buf.Get<uint64_t>();
-    for (uint32_t i = 0; i < 8; i++) {
+    for (uint32_t i = 0; i < 16; i++) {
         w.ub(i) = 0;
     }
 }
@@ -62,8 +63,8 @@ static inline __aicore__ void PocStatusFlush(PocStatusWriter &w)
     SetFlag<HardEvent::S_MTE3>(evtSMte3);
     WaitFlag<HardEvent::S_MTE3>(evtSMte3);
     GlobalTensor<uint64_t> gm;
-    gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(w.gmAddr), 8);
-    DataCopy(gm, w.ub, 8);  // UB -> GM 整页 64B
+    gm.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(w.gmAddr), 16);
+    DataCopy(gm, w.ub, 16);  // UB -> GM 整页 128B
     SetFlag<HardEvent::MTE3_S>(evtMte3S);
     WaitFlag<HardEvent::MTE3_S>(evtMte3S);
 }
