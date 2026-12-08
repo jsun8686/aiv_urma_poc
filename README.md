@@ -96,85 +96,65 @@ read 路径（client AIV 内核从 server 拉）：
 
 ```
 [POC] channel READY
-[POC] kernel done in <N> us (repeats=<R>, steady=<N/R> us/iter), agg=<bytes> bytes, bw=<B> GB/s, cores=<C> all OK
-[POC][RESULT][PASS] write path verified (1048576 bytes)
+[POC] kernel done in <N> us (repeats=<R>, steady avg=<a>/min=<m>/max=<x> us/iter), agg=<bytes> bytes, bw=<B> GB/s, cores=<C> all OK
+[POC][RESULT][PASS] read path verified (9437184 bytes)
 ```
 
-## 实验统计模式（稳态带宽）
+## 实验口径与数据校验（--warmup / --repeats / --verify-data）
 
-单次 launch 的计时窗口（下发 + sync）含固定 host 开销（LAZY_LOAD 首次物化/下发调度，实测 ~1.8 ms），
-kernel 越短占比越大：早期 log.txt 三组递减 size 的数据曾据此误读出 731/591/287 MHz "伪降频"
-与带宽骤降（10.9→8.7→3.6 GB/s）；按周期数据拟合，GetSystemCycle 实为 ~1 GHz 固定计数器。
-注意：仅剔除 host 开销算出的 ~14.9/14.8/12.6 GB/s 仍是**冷态 kernel** 值——硬件/URMA 管线自身
-另有 ~1.85x 冷启动惩罚（drain 523→285 cyc/WQE，append 的 ~313 us 固定暖机归零、只剩
-37.6 cyc/WQE 边际），单发冷口径整体低估稳态 ~2.5x。A5 真机复测（`--warmup 3 --repeats 5`，
-8 通道 × 1152B/WQE）稳态结论：
+**统一模型**：两端各申请一整段 `--size` buffer（1 次 malloc + 1 次 MemReg），**按核均分**
+`perCore = size/channels`（恒定，与 classic/batch、是否校验无关；`--size` 需整除 `--channels`，
+入参即检查）；`--api classic|batch` 只是 `poc_hcomm_mc` 内核的提交路径差异（commitWqe=0 或
+`--commit-wqe`）；`--verify-data` **只开关检查，不改变布局**。单通道 classic 无校验保留老
+`poc_hcomm_write/read` 内核基线（布局恒等：1 片 = 整块）。
 
-| size | implied clock | steady | per-iter host 开销 | 聚合 bw |
-|---|---|---|---|---|
-| 9437184 | 986 MHz | 2746.4 us | 39.0 us (1.4%) | 27.5 GB/s |
-| 4718592 | 982 MHz | 1380.6 us | 24.2 us (1.8%) | 27.3 GB/s |
-| 1179648 | 969 MHz | 349.4 us | 10.8 us (3.1%) | 27.0 GB/s |
+- `--warmup K`：丢弃的热身轮，吸收 LAZY_LOAD 首次物化/下发调度/内核/硬件管线冷启动；
+- `--repeats N`：计时轮数——**非校验**：连发（计时段首 t0、段末一次 sync，稳态=wall/N，
+  per-launch host 开销摊薄至 ~10-40 us）；**校验**：逐轮 [清零→下发→sync→读状态]，
+  steady 按 min/avg/max 报告；
+- `agg = size × repeats`：**唯一数据流量**（每字节每轮恰好读一次）。历史"复制读"日志的
+  agg 含 ×channels 放大（每核读全量且写同一块 buffer），不可直接对比；
+- **bw 口径警示**：非校验模式的 bw 是 `channels×chunk÷每WQE耗时` 的**引擎 WQE 吞吐算术**
+  （classic ~2M WQE/s/通道、batch ~3M），与数据搬运无关（实测曾打出 79.7 TB/s 算术值）；
+  真实数据带宽必须用 `--verify-data` 判读。
 
-- 每核每 WQE 总成本 ~330.7 cyc（@1GHz ≈ 0.33 us）与 size 无关，drain 占 86%——1152B 小 WQE 下
-  瓶颈是 per-WQE 固定完成开销而非链路带宽，摸链路上限需加大 `--chunk` 扫描（64KB/256KB/1MB）；
-- cores 4–7 的 append 系统性慢 ~13%（41 vs 36 ns/WQE，跨 run 一致）：通道/核放置存在固定不对称；
-- 严格 size 对照建议每轮重启 server（本轮 run2 复用了 run1 的 9MB 注册窗口，client 只读前 4.5MB，
-  读少于注册无害，但口径不严格）。
+**--verify-data**（仅 `--verify read`；classic/batch 均支持，单通道 classic 自动路由到 mc 的
+classic 分支；server 侧零改动——单 buffer 一次预填逐轮复用）：
 
-> **后记（复核修正）**：上表"聚合 bw"及 27.3 GB/s 同样是 **WQE 率算术**——warm 稳态下每 WQE
-> 成本（append ~184 cyc + drain ~275 cyc）与载荷（1152B→1MB，×878）和足迹（9MB→512MB，×56）
-> 完全无关，chunk/通道扫描曾据此打出 79.7 TB/s 的算术值；即 **`bw = channels×chunk÷每WQE耗时`，
-> 与数据搬运无关**（该口径真正测得的是引擎 WQE 吞吐：classic ~2M WQE/s/通道、batch ~3M）。
-> 引擎完成口径疑似不含数据落盘，真实数据带宽与 Drain 语义判别见下节 `--verify-data`。
+- **每轮读前同步清零**（不计时）：新鲜性——buffer 若含正确数据必为本轮写入，陈旧/缓存遗留
+  必然暴露；
+- **内核读回校验**：Drain 后每核对本地 slice 均匀采 16 点 volatile GM 轮询读回，期望值
+  `(wordIdx×K)^salt`（与 host FillPattern 同式），全部命中才算数据到达；等待周期写状态槽
+  word[7]（phase 表 `verify` 列），超时（~500ms）报 `0x9xx`（逐轮逐核定位）；
+- 逐轮打印 `iter i/N: wall / verify-wait`；计时段之后 host 全量比对兜底。
 
-摸稳态数据改用 warmup + repeats：
-
-```bash
-# server 侧同 read 路径；client 侧：
-./build/poc/poc_aiv_urma --role client --peer-ip <serverA_ip> --verify read --device 2 \
-    --channels 8 --api batch --chunk 1152 --size 9437184 --warmup 3 --repeats 20
-```
-
-- `--warmup K`：计时段前丢弃的 K 次连发（末尾一次 sync），吸收首次物化/调度/内核/硬件管线冷启动；
-- `--repeats N`：计时段内同一内核连发 N 次 + 末尾一次 sync，稳态耗时 = wall/N，`bw = N×agg/wall`；
-  `implied clock` 标定分母改为 wall/N，收敛于计数器真实频率而非伪降频；
-- 阶段耗时表取最后一遍回放的内核计数；数据校验仍在计时段之后仅做一次（不污染统计）。
-- `--warmup 0 --repeats 1`（默认）退化为原有单次冷启动行为。
-
-## 数据一致性校验模式（--verify-data）
-
-针对"引擎完成口径疑似不含数据落盘"的一锤定音实验模式（仅 `--verify read` + mc 路径，
-`--size` 需整除 `--channels`，server 侧零改动——单 buffer 一次预填逐轮复用）：
-
-- **每核独立 buffer**：搬运基址经 GM `bufTbl` 交错下发（`[2*core]`=本地、`[2*core+1]`=对端），
-  各核切分 `size/channels` 互不重叠——`agg = size`，每字节每轮恰好读一次（复制模式的 ×channels
-  放大消失），单核静默丢数据可被逐核定位；
-- **每轮读前清零**（同步 memset，不计时）：读前清零保证新鲜性——buffer 若含正确数据必为
-  本轮写入，陈旧/缓存遗留必然暴露；
-- **内核读回校验**：Drain 后内核对本地 slice 均匀采 16 点 volatile GM 轮询读回，期望值
-  `(wordIdx×K)^salt`（与 host FillPattern 同式），全部命中才算数据到达；等待周期回写状态槽
-  word[7]（phase 表 `verify` 列），超时（~500ms）报 `0x9xx`；
-- **逐轮 [清零→下发→sync→读状态]**：steady 按 min/avg/max 报告，逐轮打印 wall 与 verify-wait；
-  计时段之后 host 再做全量校验兜底。
-
-判读表：
-
-| 现象 | 结论 |
+| 判读 | 结论 |
 |---|---|
 | verify≈0 且 PASS | Drain 返回时数据已落 → steady 即真实数据带宽 |
-| verify 大但最终命中 | **CQE 完成不含数据落盘**：真带宽 ≈ size/(drain+verify)，量化坐实；MemFabric 完成语义需升级处理 |
+| verify 大但最终命中 | **CQE 完成不含数据落盘**：真带宽 ≈ size/(drain+verify)；MemFabric 完成语义需升级处理 |
 | 超时 fail `0x9xx` | 数据未到达 → 控制面/引擎问题，升级 CANN/hcomm 排查 |
 
 ```bash
-# server 侧照旧；client 侧：
+# 非校验（引擎 WQE 吞吐口径）：
 ./build/poc/poc_aiv_urma --role client --peer-ip <serverA_ip> --verify read --device 2 \
-    --channels 8 --api batch --chunk 65536 --size 9437184 --warmup 3 --repeats 5 --verify-data
+    --channels 8 --api batch --chunk 1152 --size 9437184 --warmup 3 --repeats 5
+# 数据一致性校验（真实数据带宽判别，classic/batch 均可）：
+./build/poc/poc_aiv_urma --role client --peer-ip <serverA_ip> --verify read --device 2 \
+    --channels 8 --api classic --chunk 65536 --size 9437184 --warmup 3 --repeats 5 --verify-data
 ```
 
-注意：该模式下 `--repeats` 语义从"连发"变为"逐轮清零+sync"（per-iteration 计时）。已知二阶
-caveat：上一轮未采样区域的迟到写入若落在下一轮清零之后，与下一轮同值数据不可区分（同 pattern
-同地址）——不影响 PASS/FAIL 与逐轮 verify-wait 判读，仅在极端迟到场景影响带宽归因。
+已坐实的既往结论（A5 真机）：
+
+- GetSystemCycle 为 ~1 GHz **固定计数器**（多组数据两两拟合 961/998/1056 MHz，warm 稳态
+  implied clock 收敛 969-986 MHz）——旧日志的 731/591/287 MHz "降频"是 host 固定开销
+  （~1.8 ms，LAZY_LOAD 首次物化/下发调度）被计入标定分母的假象；
+- 冷启动惩罚不止 host：单发冷 kernel 比暖态慢 ~1.85x（drain 523→285 cyc/WQE，append 的
+  ~313 us 固定暖机归零只剩 ~37.6 cyc/WQE 边际）；
+- 每 WQE 成本与载荷（1152B→1MB）和足迹（9MB→512MB）无关 → 完成口径与数据量解耦，
+  由此触发 verify-data 判别实验；
+- cores 4–7 的 append 系统性慢 ~13%（跨 run 一致）：通道/核放置存在固定不对称；
+- 二阶 caveat：上一轮未采样区域的迟到写入若落在下一轮清零之后，与下一轮同值数据不可区分
+  （同 pattern 同地址）——不影响 PASS/FAIL 与 verify-wait 判读，仅极端迟到场景影响带宽归因。
 
 ## 关键实现说明（与调研结论的对应）
 
