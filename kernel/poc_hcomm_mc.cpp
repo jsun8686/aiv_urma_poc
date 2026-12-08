@@ -68,11 +68,20 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
     LocalTensor<uint8_t> ws = wsBuf.Get<uint8_t>();
     TBuf<TPosition::VECOUT> zeroBuf;        // verify 模式全量清零 staging（32KB 零镜像）
     LocalTensor<uint64_t> zeroUb;
-    // 所有 TPipe InitBuffer 必须先于 hcomm.Init 持有 ws：之后追加分配在 CANN 9.1.0 的
-    // AscendC 上疑似重排 UB 池踩掉 hcomm workspace（WQE 黑洞头号嫌疑）；无条件提前
-    // 分配，salt=0 时不用即可（32KB 恒占无害）
+    // 所有 TPipe InitBuffer 先于 hcomm.Init（先于任何使用，AscendC 惯例）
     st.pipe.InitBuffer(zeroBuf, POC_MC_ZERO_BLOCK);
     zeroUb = zeroBuf.Get<uint64_t>();
+
+    // workspace 清零（对齐官方 asc-comm UT test_hcomm_urma_950.cpp 的 InitHcomm）：
+    // hcomm 的 512B workspace 内含 CQE staging（cqeItem_ = wqeItem_[32]，偏移 128B），
+    // Drain/PollCq 的 owner 位首次判定先于任何 GM 读——残留 UB 若为"已写"极性，完成
+    // 判定整段跳过：用陈旧/垃圾 CQE 逐个 curTail++ 假完成，并把 sqCi 假写成 sqPi 使
+    // 引擎跳过全部 WQE（零搬运 + 瞬时 Drain 伪影；跨轮残留同理——上一轮真 CQE 留在
+    // workspace 里，下一轮必假完成）。清零后 owner 恒为"未写"极性，PollCq 走真轮询。
+    __ubuf__ uint8_t *wsPtr = reinterpret_cast<__ubuf__ uint8_t *>(ws.GetPhyAddr());
+    for (uint32_t i = 0; i < POC_HCOMM_WS_SIZE; i++) {
+        wsPtr[i] = 0;
+    }
 
     Hcomm<COMM_PROTOCOL_UBC_CTP> hcomm;
     int32_t ret = hcomm.Init(ws, POC_HCOMM_WS_SIZE);

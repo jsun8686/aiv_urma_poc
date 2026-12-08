@@ -100,6 +100,14 @@ static inline __aicore__ int32_t PocTransferImpl(const PocKernelArgs *args, bool
     w.pipe.InitBuffer(wsBuf, POC_HCOMM_WS_SIZE);
     LocalTensor<uint8_t> ws = wsBuf.Get<uint8_t>();
 
+    // workspace 清零（对齐官方 asc-comm UT 的 InitHcomm；机制详见 poc_hcomm_mc.cpp 同款
+    // 注释）：hcomm 的 CQE staging 残留会让 Drain/PollCq 的 owner 首检在"已写"极性上
+    // 跳过真轮询，假完成回写 sqCi 导致引擎跳过 WQE——跨轮/跨进程 UB 残留均可触发
+    __ubuf__ uint8_t *wsPtr = reinterpret_cast<__ubuf__ uint8_t *>(ws.GetPhyAddr());
+    for (uint32_t i = 0; i < POC_HCOMM_WS_SIZE; i++) {
+        wsPtr[i] = 0;
+    }
+
     Hcomm<COMM_PROTOCOL_UBC_CTP> hcomm;
     int32_t ret = hcomm.Init(ws, POC_HCOMM_WS_SIZE);
     if (ret != 0) {
