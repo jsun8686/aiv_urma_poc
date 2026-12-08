@@ -58,6 +58,12 @@ constexpr uint32_t POC_MC_BATCH_WQEBB_MAX = POC_MC_BATCH_BUF_SIZE / 64;  // 单�
 constexpr uint64_t POC_PATTERN_K = 0x9E3779B97F4A7C15ULL;  // FillPattern 乘子（host/内核共用）
 constexpr uint32_t POC_MC_VERIFY_SAMPLES = 16;             // 每核 slice 的读回采样点数
 constexpr uint64_t POC_MC_VERIFY_TIMEOUT_CYC = 500000000ULL;  // 采样轮询超时（计数器 ~1GHz，约 500ms）
+constexpr uint32_t POC_MC_ZERO_BLOCK = 32 * 1024;  // 内核内全量清零：单次 DataCopy(UB->GM) 分块 32KB
+
+// 状态槽（每核一页 128B = 16 x u64，host 按 blockDim*128B 分配）：
+//   word[0]=状态/阶段标记  [1]=total [2]=init [3]=append [4]=commit [5]=drain [6]=wqe 数
+//   [7]=verify 等待周期    [8]=zero(内核内清零) 周期  [9]=verify 失败取证（首个不匹配点实际值）
+//   [10..15] 预留
 
 // 默认参数
 constexpr uint64_t POC_DEFAULT_BUF_SIZE = 1ULL << 20;  // 1MB

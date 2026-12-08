@@ -17,12 +17,17 @@
  *     commitWqe == 0：classic 路径，Nbi<false> 攒 WQE + 一次 Commit + Drain；
  *     commitWqe >  0：batch 路径，MakeBatchHandle + Nbi(batchHandle) 追加，
  *                    每 commitWqe 个 WQE 一次 BatchCommit，收尾 Drain(batchHandle)。
+ *   全量清零（--verify-data，isRead 且 salt != 0 时启用）：Init 后、WQE 构建前，
+ *     内核内 MTE3 以 32KB 分块 DataCopy(UB->GM) 清零本核 slice，fence 保证清零完成
+ *     后才提交 WQE——替代 host aclrtMemset（其跨引擎次序未被 fence），清零周期写 word[8]。
  *   数据一致性校验（--verify-data，isRead 且 salt != 0 时启用）：Drain 后对本地 slice
  *     均匀采 16 点 GM 轮询读回（volatile 防编译器外提），期望值 (wordIdx*K)^salt，
- *     全部命中才算数据到达；等待周期回写状态槽 word[7]，超时（~500ms）报 0x9xx——
- *     用于判别 Drain/CQE 完成语义是否覆盖"数据已写入本地目的地址"。
+ *     全部命中才算数据到达；等待周期回写状态槽 word[7]，超时（~500ms）报 0x9xx，
+ *     失败时首个不匹配点实际值写 word[9]——用于判别 Drain/CQE 完成语义是否覆盖
+ *     "数据已写入本地目的地址"。
  *   阶段耗时统计（AscendC::GetSystemCycle，与生产 HCCL AIV 代码同款接口）：
- *     每核状态槽 word[1..7] = total/init/append/commit/drain 周期数、WQE 数与 verify 等待，
+ *     每核状态槽 word[1..9] = total/init/append/commit/drain 周期数、wqe 数、
+ *     verify 等待、zero 清零与失败取证（布局见 poc_common.h 尾注），
  *     host 侧按 total cycles 对 wall time 自动标定频率后折算各阶段 us 打印。
  * 单文件单 kernel（工具链约束），公共辅助在 poc_kernel_common.h。
  */
@@ -48,7 +53,7 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
     args.chunkSize = chunkSize;
     args.commitWqe = commitWqe;
     args.isRead = isRead;
-    args.statusAddr = statusAddr + static_cast<uint64_t>(core) * 64;  // 每核独立 64B 状态槽
+    args.statusAddr = statusAddr + static_cast<uint64_t>(core) * 128;  // 每核独立 128B 状态槽（16 words）
     args.salt = salt;
 
     PocStatusWriter st;
@@ -67,6 +72,8 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
     LocalTensor<uint8_t> ws = wsBuf.Get<uint8_t>();
     TBuf<TPosition::VECOUT> batchBuf;       // batch 路径的 WQE staging buffer（仅 batch 模式 InitBuffer）
     LocalTensor<uint8_t> batchBase;         // 对应视图，MakeBatchHandle 使用
+    TBuf<TPosition::VECOUT> zeroBuf;        // verify 模式全量清零 staging（仅 verify 模式 InitBuffer）
+    LocalTensor<uint64_t> zeroUb;           // 32KB 零镜像，分块 DataCopy 到本地 slice
 
     Hcomm<COMM_PROTOCOL_UBC_CTP> hcomm;
     int32_t ret = hcomm.Init(ws, POC_HCOMM_WS_SIZE);
@@ -81,6 +88,39 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
     }
     cInit = AscendC::GetSystemCycle() - tStart;  // 含 Init/MakeBatchHandle 阶段的 buffer 准备
     PocStatusSet(st, 0, POC_STAGE_INIT_OK);
+
+    // ── 全量清零（--verify-data）：内核内 MTE3 清零本地 slice，替代 host aclrtMemset ──
+    // 动机：host memset 走 SDMA 引擎，其完成与 URMA 写/AIV 读之间的次序未被 fence
+    // （多轮 verify 0x900 失败的头号嫌疑）；内核内 DataCopy(UB->GM) 与后续 WQE 数据落盘
+    // 同流有序：清零完成（MTE3_S fence）后才进 append/commit，URMA 数据必在零之后到达
+    // ——次序闭环，新鲜性不再依赖跨引擎 API 假设。清零周期写 word[8]。
+    // 分块 32KB；host 侧已校验 perCore 为 32 的倍数（DataCopy 最小粒度 32B）。
+    int64_t cZero = 0;
+    if (args.isRead != 0 && args.salt != 0) {
+        const int64_t tZero0 = AscendC::GetSystemCycle();
+        st.pipe.InitBuffer(zeroBuf, POC_MC_ZERO_BLOCK);
+        zeroUb = zeroBuf.Get<uint64_t>();
+        const uint32_t zeroWords = POC_MC_ZERO_BLOCK / sizeof(uint64_t);
+        for (uint32_t i = 0; i < zeroWords; i++) {
+            zeroUb(i) = 0;
+        }
+        GlobalTensor<uint64_t> zeroGm;
+        // 标量写 UB -> MTE3 读 UB 硬同步（事件 ID 与 PocStatusFlush 复用 0/1，前序配对均已完成）
+        SetFlag<HardEvent::S_MTE3>(0);
+        WaitFlag<HardEvent::S_MTE3>(0);
+        uint64_t zOff = 0;
+        while (zOff < args.size) {
+            const uint64_t zLen = (args.size - zOff < POC_MC_ZERO_BLOCK) ? (args.size - zOff) : POC_MC_ZERO_BLOCK;
+            zeroGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(args.localBase + zOff),
+                                   zLen / sizeof(uint64_t));
+            DataCopy(zeroGm, zeroUb, zLen / sizeof(uint64_t));
+            zOff += zLen;
+        }
+        // MTE3 读 UB 完成 -> 后续阶段硬同步：清零已执行完毕，才允许构建/提交 WQE
+        SetFlag<HardEvent::MTE3_S>(1);
+        WaitFlag<HardEvent::MTE3_S>(1);
+        cZero = AscendC::GetSystemCycle() - tZero0;
+    }
 
     const uint64_t chunk = (args.chunkSize != 0) ? args.chunkSize : POC_DEFAULT_CHUNK;
     int32_t failCode = 0;
@@ -189,6 +229,7 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
     // = (core*size + off)/8，期望值 = (wordIdx*K)^salt（与 host FillPattern 完全同式）。
     // volatile GM 读防止编译器把轮询读外提成单次读。
     int64_t cVerify = 0;
+    uint64_t gotBad = 0;  // verify 失败取证：首个不匹配采样点的实际值（成功时保持 0）
     if (args.isRead != 0 && args.salt != 0 && failCode == 0) {
         const uint64_t lastOff = (args.size >= 8) ? (args.size - 8) : 0;
         const int64_t tVerify0 = AscendC::GetSystemCycle();
@@ -207,6 +248,7 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
                 const uint64_t expect = (wordIdx * POC_PATTERN_K) ^ args.salt;
                 if (got != expect) {
                     kBad = k;
+                    gotBad = got;
                     break;
                 }
             }
@@ -224,7 +266,7 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
     }
 
     // 阶段统计回写：word[1]=total, [2]=init, [3]=append, [4]=commit, [5]=drain,
-    // [6]=wqe 数, [7]=verify 读回等待周期（未启用时为 0）
+    // [6]=wqe 数, [7]=verify 等待, [8]=zero 内核内清零周期, [9]=verify 失败取证值
     const int64_t tEnd = AscendC::GetSystemCycle();
     PocStatusSet(st, 1, static_cast<uint64_t>(tEnd - tStart));
     PocStatusSet(st, 2, static_cast<uint64_t>(cInit));
@@ -233,6 +275,8 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
     PocStatusSet(st, 5, static_cast<uint64_t>(cDrain));
     PocStatusSet(st, 6, nWqe);
     PocStatusSet(st, 7, static_cast<uint64_t>(cVerify));
+    PocStatusSet(st, 8, static_cast<uint64_t>(cZero));
+    PocStatusSet(st, 9, gotBad);
     PocStatusSet(st, 0, (failCode == 0) ? POC_STATUS_OK : (POC_STATUS_FAIL_BASE + failCode));
     PocKernelEpilogue();  // c310 平台收尾约定，所有核无条件执行
 }

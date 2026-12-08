@@ -204,6 +204,18 @@ int ParseArgs(int argc, char **argv, PocOptions &opt)
         printf("[POC][ERROR] --verify-data only supports --verify read (client pulls from server)\n");
         return -1;
     }
+    if (opt.verifyData) {
+        // 内核全量清零走 MTE3 DataCopy（最小粒度 32B）：perCore 需为 32 的倍数且 >= 32
+        const uint64_t perCore = opt.size / opt.channels;
+        if (perCore < 32) {
+            printf("[POC][ERROR] --verify-data requires per-core slice >= 32 bytes (size/channels)\n");
+            return -1;
+        }
+        if (perCore % 32 != 0) {
+            printf("[POC][ERROR] --verify-data requires per-core slice (size/channels) to be a multiple of 32\n");
+            return -1;
+        }
+    }
     return 0;
 }
 
@@ -531,15 +543,17 @@ void SetupLegacyLaunch(const PocOptions &opt, void *devBuf, void *statusBuf, voi
 }
 
 // 统一轮循环：warmup 段丢弃 + timed 段计时。
-//   校验开（roundSync）：逐轮 [同步清零(不计时) -> 下发 -> sync -> D2H 状态 -> 逐核检查]，
-//     清零保证新鲜性（buffer 含正确数据必为本轮写入），逐轮 wall/verify 计入统计；
+//   校验开（roundSync）：逐轮 [下发 -> sync -> D2H 状态 -> 逐核检查]。清零在内核内完成
+//     （MTE3 全量清零本核 slice，fence 后才提交 WQE——替代 host aclrtMemset，其跨引擎
+//     次序未被 fence），新鲜性由内核保证：buffer 含正确数据必为本轮写入；
 //   校验关：warmup 段末一次 sync 丢弃，计时段连发（段首 t0、段末一次 sync）。
 // 失败时已打印错误并（read 模式）已通知 server；返回 -1 由调用方退出清理。
 // plan 取非 const 引用：kargs 需以 void* 交给 aclrtLaunchKernelWithHostArgs
 int RunRounds(PocDynApi &api, const PocOptions &opt, void *func, void *devBuf, void *statusBuf, void *stream,
               int oobFd, PocLaunchPlan &plan, PocRunStats &stats)
 {
-    stats.statusSlots.assign(plan.blockDim * 8, 0);
+    (void)devBuf;  // 清零已移入内核（verify 模式），host 不再触碰数据 buffer
+    stats.statusSlots.assign(plan.blockDim * 16, 0);
     const uint32_t totalRounds = opt.warmup + opt.repeats;
     const bool roundSync = opt.verifyData;  // 校验模式逐轮 sync（清零必须落在每轮 launch 前）
     bool failed = false;
@@ -568,10 +582,16 @@ int RunRounds(PocDynApi &api, const PocOptions &opt, void *func, void *devBuf, v
             return false;
         }
         for (uint32_t c = 0; c < plan.blockDim; c++) {
-            if (stats.statusSlots[c * 8] != POC_STATUS_OK) {
+            const uint64_t st0 = stats.statusSlots[c * 16];
+            if (st0 != POC_STATUS_OK) {
                 printf("[POC][ERROR] %s round %u core %u status not OK: 0x%llx (%s)\n", stage, round + 1, c,
-                       (unsigned long long)stats.statusSlots[c * 8],
-                       DecodeKernelStatus(stats.statusSlots[c * 8]).c_str());
+                       (unsigned long long)st0, DecodeKernelStatus(st0).c_str());
+                if (st0 >= POC_STATUS_FAIL_BASE && (st0 - POC_STATUS_FAIL_BASE) >= 0x900) {
+                    // E2 取证：verify 失败时内核带回首个不匹配采样点的实际值
+                    // （全 0=数据没来/被清零；旧 pattern=陈旧；其他=数据损坏）
+                    printf("[POC][ERROR]   verify forensics core %u: mismatch actual value = 0x%llx\n", c,
+                           (unsigned long long)stats.statusSlots[c * 16 + 9]);
+                }
                 return false;
             }
         }
@@ -580,15 +600,6 @@ int RunRounds(PocDynApi &api, const PocOptions &opt, void *func, void *devBuf, v
 
     for (uint32_t r = 0; r < totalRounds && !failed; r++) {
         const bool timed = (r >= opt.warmup);
-        if (roundSync) {
-            // 读前同步清零（不计时）：新鲜性——buffer 若含正确数据必为本轮写入
-            const int32_t mr = api.aclrtMemset(devBuf, opt.size, 0, opt.size);
-            if (mr != 0) {
-                printf("[POC][ERROR] aclrtMemset(0) ret=%d (round %u/%u)\n", mr, r + 1, totalRounds);
-                failed = true;
-                break;
-            }
-        }
         const uint64_t t0 = (timed && roundSync) ? PocNowUs() : 0;
         if (timed && !roundSync && r == opt.warmup) {
             tSeg0 = PocNowUs();  // 连发计时段首（首个计时轮 launch 前）
@@ -617,7 +628,7 @@ int RunRounds(PocDynApi &api, const PocOptions &opt, void *func, void *devBuf, v
             if (timed) {
                 double vMax = 0.0;  // 该轮 verify 等待（核间最大）
                 for (uint32_t c = 0; c < plan.blockDim; c++) {
-                    const double v = static_cast<double>(stats.statusSlots[c * 8 + 7]);
+                    const double v = static_cast<double>(stats.statusSlots[c * 16 + 7]);
                     if (v > vMax) {
                         vMax = v;
                     }
@@ -694,7 +705,7 @@ void PrintRunStats(const PocOptions &opt, const PocLaunchPlan &plan, const PocRu
     // wqe 数与 verify 等待（均为最后一轮的计数），标定分母用稳态单次耗时
     uint64_t totCyc = 0;
     for (uint32_t c = 0; c < blockDim; c++) {
-        totCyc += stats.statusSlots[c * 8 + 1];
+        totCyc += stats.statusSlots[c * 16 + 1];
     }
     // 连发摊薄 host 开销后，该标定收敛于 GetSystemCycle 计数器真实频率
     // （log 数据拟合 ~1 GHz 固定计数器），不再把固定开销误读成降频
@@ -703,27 +714,45 @@ void PrintRunStats(const PocOptions &opt, const PocLaunchPlan &plan, const PocRu
         : 1.0;  // 无有效计数时退化为 1.0 防除零，数值仅作占位
     const double mhz = impliedMhz > 0.0 ? impliedMhz : 1.0;
     printf("[POC] phase timing (implied core clock %.0f MHz; cells are cycles/us):\n", impliedMhz);
-    printf("[POC] %4s %14s %14s %14s %14s %14s %14s %9s %11s\n", "core", "total", "init", "append(sqe)", "commit",
-           "drain(cq)", "verify(cq)", "wqe", "append ns/wqe");
-    double sum[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    printf("[POC] %4s %14s %14s %14s %14s %14s %14s %14s %9s %11s\n", "core", "total", "init", "zero(cq)",
+           "append(sqe)", "commit", "drain(cq)", "verify(cq)", "wqe", "append ns/wqe");
+    double sum[7] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};  // total/init/zero/append/commit/drain/verify
     for (uint32_t c = 0; c < blockDim; c++) {
-        const uint64_t *w = &stats.statusSlots[c * 8];
+        const uint64_t *w = &stats.statusSlots[c * 16];
         const double appNs = (w[6] > 0)
             ? static_cast<double>(w[3]) / mhz * 1000.0 / static_cast<double>(w[6]) : 0.0;
-        printf("[POC] %4u %7llu/%6.1f %7llu/%6.1f %7llu/%6.1f %7llu/%6.1f %7llu/%6.1f %7llu/%6.1f %9llu %11.1f\n",
+        printf("[POC] %4u %7llu/%6.1f %7llu/%6.1f %7llu/%6.1f %7llu/%6.1f %7llu/%6.1f %7llu/%6.1f %7llu/%6.1f "
+               "%9llu %11.1f\n",
                c, (unsigned long long)w[1], w[1] / mhz, (unsigned long long)w[2], w[2] / mhz,
-               (unsigned long long)w[3], w[3] / mhz, (unsigned long long)w[4], w[4] / mhz,
-               (unsigned long long)w[5], w[5] / mhz, (unsigned long long)w[7], w[7] / mhz,
-               (unsigned long long)w[6], appNs);
-        for (int k = 0; k < 5; k++) {
-            sum[k] += static_cast<double>(w[1 + k]);
-        }
-        sum[5] += static_cast<double>(w[7]);
+               (unsigned long long)w[8], w[8] / mhz, (unsigned long long)w[3], w[3] / mhz,
+               (unsigned long long)w[4], w[4] / mhz, (unsigned long long)w[5], w[5] / mhz,
+               (unsigned long long)w[7], w[7] / mhz, (unsigned long long)w[6], appNs);
+        sum[0] += static_cast<double>(w[1]);
+        sum[1] += static_cast<double>(w[2]);
+        sum[2] += static_cast<double>(w[8]);
+        sum[3] += static_cast<double>(w[3]);
+        sum[4] += static_cast<double>(w[4]);
+        sum[5] += static_cast<double>(w[5]);
+        sum[6] += static_cast<double>(w[7]);
     }
-    printf("[POC] %4s %7.0f/%6.1f %7.0f/%6.1f %7.0f/%6.1f %7.0f/%6.1f %7.0f/%6.1f %7.0f/%6.1f\n", "avg",
+    printf("[POC] %4s %7.0f/%6.1f %7.0f/%6.1f %7.0f/%6.1f %7.0f/%6.1f %7.0f/%6.1f %7.0f/%6.1f %7.0f/%6.1f\n", "avg",
            sum[0] / blockDim, sum[0] / blockDim / mhz, sum[1] / blockDim, sum[1] / blockDim / mhz,
            sum[2] / blockDim, sum[2] / blockDim / mhz, sum[3] / blockDim, sum[3] / blockDim / mhz,
-           sum[4] / blockDim, sum[4] / blockDim / mhz, sum[5] / blockDim, sum[5] / blockDim / mhz);
+           sum[4] / blockDim, sum[4] / blockDim / mhz, sum[5] / blockDim, sum[5] / blockDim / mhz,
+           sum[6] / blockDim, sum[6] / blockDim / mhz);
+    if (opt.verifyData) {
+        // 内核内全量清零成本与净带宽：wall 含 zero，剔除后为纯数据口径
+        double zeroCycSum = 0.0;
+        for (uint32_t c = 0; c < blockDim; c++) {
+            zeroCycSum += static_cast<double>(stats.statusSlots[c * 16 + 8]);
+        }
+        const double zeroUsPerIter = zeroCycSum / blockDim / mhz;
+        const double zeroTotalUs = zeroUsPerIter * opt.repeats;
+        printf("[POC] zero(in-kernel): avg=%.1f us/iter; bw(excl. zero)=%.1f GB/s\n", zeroUsPerIter,
+               (stats.wallUs > zeroTotalUs)
+                   ? (static_cast<double>(stats.aggBytes) / (stats.wallUs - zeroTotalUs) / 1000.0)
+                   : 0.0);
+    }
     if (opt.verifyData && !stats.iterVerifyCyc.empty()) {
         double vSum = 0.0;
         double vMax = 0.0;
@@ -870,7 +899,7 @@ int main(int argc, char **argv)
             printf("[POC][ERROR] aclrtMalloc(%llu) ret=%d\n", (unsigned long long)opt.size, ret);
             break;
         }
-        const size_t statusBytes = static_cast<size_t>(opt.channels) * 64;  // 每核 64B 状态槽
+        const size_t statusBytes = static_cast<size_t>(opt.channels) * 128;  // 每核 128B 状态槽（16 words）
         ret = api.aclrtMalloc(&statusBuf, statusBytes, 0);
         if (ret != 0 || statusBuf == nullptr) {
             printf("[POC][ERROR] aclrtMalloc status ret=%d\n", ret);

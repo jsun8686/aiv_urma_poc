@@ -118,14 +118,19 @@ read 路径（client AIV 内核从 server 拉）：
   （classic ~2M WQE/s/通道、batch ~3M），与数据搬运无关（实测曾打出 79.7 TB/s 算术值）；
   真实数据带宽必须用 `--verify-data` 判读。
 
-**--verify-data**（仅 `--verify read`；classic/batch 均支持，单通道 classic 自动路由到 mc 的
-classic 分支；server 侧零改动——单 buffer 一次预填逐轮复用）：
+**--verify-data**（仅 `--verify read`，perCore=size/channels 需为 32 的倍数；classic/batch
+均支持，单通道 classic 自动路由到 mc 的 classic 分支；server 侧零改动——单 buffer 一次
+预填逐轮复用）：
 
-- **每轮读前同步清零**（不计时）：新鲜性——buffer 若含正确数据必为本轮写入，陈旧/缓存遗留
-  必然暴露；
+- **内核内全量清零**（替代 host memset）：每轮 Init 后、WQE 构建前，内核以 32KB 分块
+  DataCopy(UB→GM, MTE3) 清零本核 slice，fence 后才提交 WQE——"清零先于数据落盘"的次序
+  在内核内闭环（曾怀疑 host aclrtMemset 的跨引擎次序未被 fence 是多轮 0x900 失败主因）；
+  清零周期写 word[8]（phase 表 `zero` 列），另打印 `bw(excl. zero)` 净带宽；
 - **内核读回校验**：Drain 后每核对本地 slice 均匀采 16 点 volatile GM 轮询读回，期望值
-  `(wordIdx×K)^salt`（与 host FillPattern 同式），全部命中才算数据到达；等待周期写状态槽
-  word[7]（phase 表 `verify` 列），超时（~500ms）报 `0x9xx`（逐轮逐核定位）；
+  `(wordIdx×K)^salt`（与 host FillPattern 同式），全部命中才算数据到达；等待周期写
+  word[7]（`verify` 列），超时（~500ms）报 `0x9xx`（逐轮逐核定位），失败时首个不匹配点
+  实际值写 word[9]——host 失败路径打印取证值（全 0=数据没来/被清零；旧 pattern=陈旧；
+  其他=数据损坏）；
 - 逐轮打印 `iter i/N: wall / verify-wait`；计时段之后 host 全量比对兜底。
 
 | 判读 | 结论 |
@@ -153,6 +158,10 @@ classic 分支；server 侧零改动——单 buffer 一次预填逐轮复用）
 - 每 WQE 成本与载荷（1152B→1MB）和足迹（9MB→512MB）无关 → 完成口径与数据量解耦，
   由此触发 verify-data 判别实验；
 - cores 4–7 的 append 系统性慢 ~13%（跨 run 一致）：通道/核放置存在固定不对称；
+- 单发冷态（无 warmup）实测真实带宽：单通道 1MB chunk ≈ **16.6/16.7 GB/s**（drain 占
+  94%、verify≈12us——冷态单发时 Drain≈数据已落）；但 host memset 清零下 warmup 第 2 轮起
+  verify 0x900（Drain 返回成功而数据 500ms 未到）——嫌疑集中在 memset 跨引擎次序或引擎
+  对重复 WQE 短路，已改内核内全量清零判别（见上）；
 - 二阶 caveat：上一轮未采样区域的迟到写入若落在下一轮清零之后，与下一轮同值数据不可区分
   （同 pattern 同地址）——不影响 PASS/FAIL 与 verify-wait 判读，仅极端迟到场景影响带宽归因。
 
