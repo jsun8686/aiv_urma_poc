@@ -131,13 +131,47 @@ read 路径（client AIV 内核从 server 拉）：
   word[7]（`verify` 列），超时（~500ms）报 `0x9xx`（逐轮逐核定位），失败时首个不匹配点
   实际值写 word[9]——host 失败路径打印取证值（全 0=数据没来/被清零；旧 pattern=陈旧；
   其他=数据损坏）；
-- 逐轮打印 `iter i/N: wall / verify-wait`；计时段之后 host 全量比对兜底。
+- 逐轮打印 phase 行 `round X/N: total/zero/append/commit/drain/verify/wqe cyc`（**所有模式
+  默认输出**：roundSync=严格逐轮；连发=仅最近一次 launch 的内核——各轮共享状态槽，非校验
+  跑法同样可见短路签名）与 `iter i/N: wall / verify-wait`；计时段之后 host 全量比对兜底。
 
 | 判读 | 结论 |
 |---|---|
 | verify≈0 且 PASS | Drain 返回时数据已落 → steady 即真实数据带宽 |
 | verify 大但最终命中 | **CQE 完成不含数据落盘**：真带宽 ≈ size/(drain+verify)；MemFabric 完成语义需升级处理 |
 | 超时 fail `0x9xx` | 数据未到达 → 控制面/引擎问题，升级 CANN/hcomm 排查 |
+
+**--vary-wqe N**（变-WQE 判别；仅 client，前置 `--verify read` + `--verify-data` +
+`--channels 1`，`size%N==0` 且子区 size/N 为 32 与 `--chunk` 的倍数）：
+
+已坐实引擎对"同通道逐位相同 WQE（同 src/dst/len）"第 2 轮起短路（drain 128× 塌缩、
+verify 超时、gotBad=0x0）。本开关判别**短路匹配键的维度**：每轮 launch 前把本地 dst
+基址轮换到第 `r%N` 个互不重叠子区（host 8B H2D 改写 GM bufTbl 本地项——内核入口才读
+bufTbl，清零/verify 窗口随 dst 自动跟随，**内核与 server 零改动**）；ioBytes 收缩为
+size/N，src 与对端不变。
+
+- 口径：每轮流量 = size/N（agg = size/N×repeats）；**判读看逐轮 phase 行的 drain**：
+  数据受限基线 ≈ 2.33M/N cyc（64MB 单通道实测 2.33M cyc 按量缩放），短路塌缩 ≈ 18k cyc；
+  host 全量检查只覆盖末轮子区（窗口内相对字序号锚定），其余轮以内核 16 点 verify 为闸门；
+- 轮序（N=2, warmup 3, repeats 5）：r=0 冷基线 → r=1 全新地址（**主判别**）→ r=2 复现
+  r=0 且中间隔一轮（**键的持续性**：历史集合 vs LRU-1）→ r≥3 稳态确认。
+
+| 轮 2（首个新地址） | 轮 3（复现轮 1，中间隔一轮） | 结论 |
+|---|---|---|
+| drain ≈ 2.33M/N | ≈ 18k | 键=dst 地址级、历史集合命中（任意历史 WQE） |
+| ≈ 2.33M/N | ≈ 2.33M/N | 键=dst 地址级、LRU-1（仅比对上一条）→ 双 buffer 轮换即可规避 |
+| ≈ 18k | ≈ 18k | 键粗于 (src,dst,len)（src/通道级）→ 需追加变 src/变 len 探针 |
+
+```bash
+# 判别主实验（N=2 双子区轮换；server 侧命令与既往完全相同）：
+./build/poc/poc_aiv_urma --role client --peer-ip <serverA_ip> --verify read --device 0 \
+    --channels 1 --api batch --chunk 1048576 --size 67108864 \
+    --warmup 3 --repeats 5 --verify-data --vary-wqe 2
+# 全新鲜对照（8 轮 8 区，无一 WQE 重复）：
+./build/poc/poc_aiv_urma --role client --peer-ip <serverA_ip> --verify read --device 0 \
+    --channels 1 --api batch --chunk 1048576 --size 67108864 \
+    --warmup 0 --repeats 8 --verify-data --vary-wqe 8
+```
 
 ```bash
 # 非校验（引擎 WQE 吞吐口径）：

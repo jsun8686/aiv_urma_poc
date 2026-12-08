@@ -61,6 +61,7 @@ struct PocOptions {
     uint32_t repeats = 1;                   // 实验统计：计时段内同一内核连发次数（末尾一次 sync，稳态值=wall/N）
     uint32_t warmup = 0;                    // 实验统计：计时段前丢弃的热身下发次数（吸收首次物化/调度/内核冷启动）
     bool verifyData = false;                // 数据一致性校验模式：每核独立切分 + 每轮读前清零 + 内核读回校验
+    uint32_t varyWqe = 0;                   // 变-WQE 判别：N 个轮换子区（本地 dst 逐轮换址，判短路键维度），0=关
 };
 
 void Usage(const char *bin)
@@ -84,9 +85,13 @@ void Usage(const char *bin)
            "  --warmup N          discarded warm-up rounds before timing (default 0)\n"
            "  --repeats N         timed rounds (default 1): back-to-back with single sync, or\n"
            "                      per-round [zero->launch->sync] when --verify-data is on\n"
-           "  --verify-data       data consistency check (read only): zero buffer each round,\n"
-           "                      kernel read-back verify after Drain; layout is per-core sliced\n"
-           "                      either way (size must divide by channels)\n",
+            "  --verify-data       data consistency check (read only): zero buffer each round,\n"
+            "                      kernel read-back verify after Drain; layout is per-core sliced\n"
+            "                      either way (size must divide by channels)\n"
+            "  --vary-wqe N        vary-WQE dedup-key probe (client only; requires --verify read +\n"
+            "                      --verify-data + --channels 1): rotate local dst across N\n"
+            "                      sub-regions each round (round r uses sub r%%N); per-round\n"
+            "                      traffic = size/N, judge by per-round drain cycles (see README)\n",
            bin, POC_DEFAULT_OOB_PORT, (unsigned long long)POC_DEFAULT_BUF_SIZE,
            (unsigned long long)POC_DEFAULT_CHUNK, POC_DEFAULT_HCOMM_PORT, 120U);
 }
@@ -138,6 +143,8 @@ int ParseArgs(int argc, char **argv, PocOptions &opt)
             opt.repeats = static_cast<uint32_t>(atoi(next("--repeats")));
         } else if (k == "--verify-data") {
             opt.verifyData = true;
+        } else if (k == "--vary-wqe") {
+            opt.varyWqe = static_cast<uint32_t>(atoi(next("--vary-wqe")));
         } else if (k == "--help" || k == "-h") {
             Usage(argv[0]);
             exit(0);
@@ -216,6 +223,33 @@ int ParseArgs(int argc, char **argv, PocOptions &opt)
             return -1;
         }
     }
+    if (opt.varyWqe != 0) {
+        if (opt.varyWqe < 2 || opt.varyWqe > 1000) {
+            printf("[POC][ERROR] --vary-wqe must be in 2..1000 (0 = off)\n");
+            return -1;
+        }
+        if (opt.role != "client") {
+            printf("[POC][ERROR] --vary-wqe is a client-side probe flag\n");
+            return -1;
+        }
+        if (!opt.verifyData) {
+            // 连发模式轮间无 sync：逐轮改写 GM bufTbl 会与在飞内核竞态，强制 roundSync
+            printf("[POC][ERROR] --vary-wqe requires --verify-data (per-round sync)\n");
+            return -1;
+        }
+        if (opt.channels != 1) {
+            // 内核 verify 锚定 wordIdx = core*ioBytes+off；ioBytes 收缩为 size/N 后多核切分
+            // 与 server 按绝对位置预填的 pattern 错位，判别实验只需单通道
+            printf("[POC][ERROR] --vary-wqe requires --channels 1 (verify word anchoring)\n");
+            return -1;
+        }
+        const uint64_t sub = opt.size / opt.varyWqe;
+        if (opt.size % opt.varyWqe != 0 || sub % 32 != 0 || sub % opt.chunk != 0) {
+            printf("[POC][ERROR] --vary-wqe requires size %% N == 0 and sub-region (size/N) to be a "
+                   "multiple of 32 and of --chunk\n");
+            return -1;
+        }
+    }
     return 0;
 }
 
@@ -275,10 +309,16 @@ void FillPattern(std::vector<uint64_t> &host, uint64_t words, uint64_t salt)
     }
 }
 
-int CheckBuffer(PocDynApi &api, void *devBuf, uint64_t size, uint64_t salt, size_t &firstBadIdx)
+int CheckBuffer(PocDynApi &api, void *devBuf, uint64_t size, uint64_t salt, size_t &firstBadIdx,
+                uint64_t firstWord = 0)
 {
+    // firstWord：被检窗口的起始字序号（默认 0=整块，既有调用语义不变）。变-WQE 模式下
+    // 全量检查只覆盖末轮活动子区：期望值与内核 verify 同锚——按窗口内相对字序号 (i*K)^salt
+    // （dst 轮换后数据值随 src 位置，与 buffer 绝对位置不再一致）。
     std::vector<uint64_t> host(size / sizeof(uint64_t) + 1, 0);
-    const int32_t ret = api.aclrtMemcpy(host.data(), host.size() * sizeof(uint64_t), devBuf, size, 2 /*D2H*/);
+    const uint64_t windowBase = reinterpret_cast<uint64_t>(devBuf) + firstWord * sizeof(uint64_t);
+    const int32_t ret = api.aclrtMemcpy(host.data(), host.size() * sizeof(uint64_t),
+                                        reinterpret_cast<const void *>(windowBase), size, 2 /*D2H*/);
     if (ret != 0) {
         printf("[POC][ERROR] D2H memcpy failed, ret=%d\n", ret);
         return -1;
@@ -288,8 +328,10 @@ int CheckBuffer(PocDynApi &api, void *devBuf, uint64_t size, uint64_t salt, size
         const uint64_t expect = (static_cast<uint64_t>(i) * POC_PATTERN_K) ^ salt;
         if (host[i] != expect) {
             firstBadIdx = i;
-            printf("[POC][DEBUG] first mismatch at word %zu: actual=0x%016llx expected=0x%016llx\n", i,
-                   (unsigned long long)host[i], (unsigned long long)expect);
+            printf("[POC][DEBUG] first mismatch at window word %zu (buffer word %llu): actual=0x%016llx "
+                   "expected=0x%016llx\n",
+                   i, (unsigned long long)(i + firstWord), (unsigned long long)host[i],
+                   (unsigned long long)expect);
             return 1;
         }
     }
@@ -452,6 +494,8 @@ struct PocLaunchPlan {
     uint32_t blockDim = 1;           // mc = channels；老内核路径恒为 1
     void *channelTblBuf = nullptr;   // mc：GM 通道句柄表（非空才需释放）
     void *bufTblBuf = nullptr;       // mc：GM 搬运基址表（非空才需释放）
+    uint32_t varyN = 0;              // 变-WQE 判别：轮换子区数（0=关；RunRounds 逐轮 H2D 改写 bufTbl 本地项）
+    uint64_t varySub = 0;            // 变-WQE 判别：子区字节数 = size/N（ioBytes 相应改传该值）
 };
 
 // 轮循环产出统计
@@ -460,7 +504,7 @@ struct PocRunStats {
     double steadyUs = 0.0;              // 稳态单轮（连发=wall/repeats；逐轮=avg）
     double steadyMinUs = 0.0;           // 逐轮 min/max；连发模式无逐轮数据时与 avg 相同
     double steadyMaxUs = 0.0;
-    uint64_t aggBytes = 0;              // = size × repeats：每字节每轮恰好读一次
+    uint64_t aggBytes = 0;              // 唯一数据流量：每轮字节数 × repeats（vary-wqe 时每轮 = size/N）
     std::vector<double> iterVerifyCyc;  // 校验模式：逐轮 verify 等待周期（核间最大）
     std::vector<uint64_t> statusSlots;  // 最后一轮状态槽（blockDim*8），phase 表数据源
 };
@@ -506,7 +550,12 @@ int SetupMcLaunch(PocDynApi &api, const PocOptions &opt, void *devBuf, void *sta
     plan.argsSize = sizeof(uint64_t) * 9;
     plan.kargs[0] = reinterpret_cast<uint64_t>(plan.channelTblBuf);
     plan.kargs[1] = reinterpret_cast<uint64_t>(plan.bufTblBuf);
-    plan.kargs[2] = perCore;
+    // 变-WQE 判别（--vary-wqe N，仅 channels=1）：ioBytes 收缩为子区大小 perCore/N，每轮只
+    // 搬一个子区；bufTbl 本地项（dst 基址）由 RunRounds 逐轮 H2D 改写到第 r%N 个子区，
+    // src 项与对端 buffer 不变（server 零改动）
+    plan.varyN = opt.varyWqe;
+    plan.varySub = (opt.varyWqe != 0) ? (perCore / opt.varyWqe) : 0;
+    plan.kargs[2] = (opt.varyWqe != 0) ? plan.varySub : perCore;
     plan.kargs[3] = opt.chunk;
     plan.kargs[4] = (opt.api == "batch") ? opt.commitWqe : 0;  // classic=0 / batch=commitWqe
     plan.kargs[5] = (opt.verify == "read") ? 1 : 0;
@@ -514,11 +563,11 @@ int SetupMcLaunch(PocDynApi &api, const PocOptions &opt, void *devBuf, void *sta
     plan.kargs[7] = opt.verifyData ? 0xA5A5A5A5A5A5A5A5ULL : 0;  // server 盐；0=关闭内核读回校验
     plan.kargs[8] = reinterpret_cast<uint64_t>(overflowBuf);
     printf("[POC] launch args(mc): chTbl=%#llx bufTbl=%#llx perCore=%llu chunk=%llu commitWqe=%llu "
-           "isRead=%llu status=%#llx salt=%#llx verify=%u blocks=%u\n",
+           "isRead=%llu status=%#llx salt=%#llx verify=%u blocks=%u varyWqe=%u/%llu\n",
            (unsigned long long)plan.kargs[0], (unsigned long long)plan.kargs[1], (unsigned long long)perCore,
            (unsigned long long)plan.kargs[3], (unsigned long long)plan.kargs[4], (unsigned long long)plan.kargs[5],
            (unsigned long long)plan.kargs[6], (unsigned long long)plan.kargs[7],
-           opt.verifyData ? 1u : 0u, plan.blockDim);
+           opt.verifyData ? 1u : 0u, plan.blockDim, plan.varyN, (unsigned long long)plan.varySub);
     return 0;
 }
 
@@ -552,7 +601,7 @@ void SetupLegacyLaunch(const PocOptions &opt, void *devBuf, void *statusBuf, voi
 int RunRounds(PocDynApi &api, const PocOptions &opt, void *func, void *devBuf, void *statusBuf, void *stream,
               int oobFd, PocLaunchPlan &plan, PocRunStats &stats)
 {
-    (void)devBuf;  // 清零已移入内核（verify 模式），host 不再触碰数据 buffer
+    // devBuf 数据面 host 不再触碰（清零已入内核）；仅 --vary-wqe 轮换时改写 bufTbl 本地项（见轮循环）
     stats.statusSlots.assign(plan.blockDim * 16, 0);
     const uint32_t totalRounds = opt.warmup + opt.repeats;
     const bool roundSync = opt.verifyData;  // 校验模式逐轮 sync（清零必须落在每轮 launch 前）
@@ -581,29 +630,29 @@ int RunRounds(PocDynApi &api, const PocOptions &opt, void *func, void *devBuf, v
             printf("[POC][ERROR] read kernel status ret=%d (%s round %u/%u)\n", m, stage, round + 1, totalRounds);
             return false;
         }
-        // 逐轮 phase 打印（原始周期，不除标定频率；含失败轮——先打后检）：
+        // 逐轮 phase 打印（原始周期，不除标定频率；含失败轮——先打后检；默认输出，无开关）：
         // B/C 判别关键——看第 2 轮起 drain 是塌缩到万级 cyc（引擎对重复 WQE 短路、
-        // 数据不搬，CQ 却报完成）还是维持数据受限量级（数据在搬，清零 fence 不足）
-        if (opt.verifyData) {
-            double avg[5] = {0.0, 0.0, 0.0, 0.0, 0.0};  // total/zero/append/commit/drain 核均值
-            double vMax = 0.0;                          // verify 核间最大
-            for (uint32_t c = 0; c < plan.blockDim; c++) {
-                const uint64_t *w = &stats.statusSlots[c * 16];
-                avg[0] += static_cast<double>(w[1]);
-                avg[1] += static_cast<double>(w[8]);
-                avg[2] += static_cast<double>(w[3]);
-                avg[3] += static_cast<double>(w[4]);
-                avg[4] += static_cast<double>(w[5]);
-                if (w[7] > vMax) {
-                    vMax = static_cast<double>(w[7]);
-                }
+        // 数据不搬，CQ 却报完成）还是维持数据受限量级（数据在搬，清零 fence 不足）。
+        // 语义：roundSync（--verify-data）= 严格逐轮；连发 = 仅最近一次 launch 的内核
+        // （各轮共享状态槽，async 连发下只有末次落盘可读）——非校验跑法同样可见短路签名。
+        double avg[5] = {0.0, 0.0, 0.0, 0.0, 0.0};  // total/zero/append/commit/drain 核均值
+        double vMax = 0.0;                          // verify 核间最大
+        for (uint32_t c = 0; c < plan.blockDim; c++) {
+            const uint64_t *w = &stats.statusSlots[c * 16];
+            avg[0] += static_cast<double>(w[1]);
+            avg[1] += static_cast<double>(w[8]);
+            avg[2] += static_cast<double>(w[3]);
+            avg[3] += static_cast<double>(w[4]);
+            avg[4] += static_cast<double>(w[5]);
+            if (w[7] > vMax) {
+                vMax = static_cast<double>(w[7]);
             }
-            const double n = static_cast<double>(plan.blockDim);
-            printf("[POC] round %u/%u (%s): total=%.0f zero=%.0f append=%.0f commit=%.0f drain=%.0f "
-                   "verify=%.0f wqe=%llu cyc (avg over %u cores)\n",
-                   round + 1, totalRounds, stage, avg[0] / n, avg[1] / n, avg[2] / n, avg[3] / n, avg[4] / n, vMax,
-                   (unsigned long long)stats.statusSlots[6], plan.blockDim);
         }
+        const double n = static_cast<double>(plan.blockDim);
+        printf("[POC] round %u/%u (%s): total=%.0f zero=%.0f append=%.0f commit=%.0f drain=%.0f "
+               "verify=%.0f wqe=%llu cyc (avg over %u cores)\n",
+               round + 1, totalRounds, stage, avg[0] / n, avg[1] / n, avg[2] / n, avg[3] / n, avg[4] / n, vMax,
+               (unsigned long long)stats.statusSlots[6], plan.blockDim);
         for (uint32_t c = 0; c < plan.blockDim; c++) {
             const uint64_t st0 = stats.statusSlots[c * 16];
             if (st0 != POC_STATUS_OK) {
@@ -626,6 +675,22 @@ int RunRounds(PocDynApi &api, const PocOptions &opt, void *func, void *devBuf, v
         const uint64_t t0 = (timed && roundSync) ? PocNowUs() : 0;
         if (timed && !roundSync && r == opt.warmup) {
             tSeg0 = PocNowUs();  // 连发计时段首（首个计时轮 launch 前）
+        }
+        // 变-WQE 判别（--vary-wqe N，强制 roundSync）：换本地 dst 子区 r%N——8B 同步 H2D 改写
+        // GM bufTbl 本地项。轮间已 sync、拷贝阻塞返回，无在飞内核竞态；内核入口才读 bufTbl，
+        // 清零/verify 窗口随 localBase 自动跟随；src 与 server 侧不变（r=0 的子区 0 即 bufTbl
+        // 初值，无需改写）。WQE (dst,src,len) 逐轮不同——判引擎短路匹配键的维度。
+        if (plan.varyN != 0 && r != 0) {
+            const uint64_t varyBase = reinterpret_cast<uint64_t>(devBuf) + (r % plan.varyN) * plan.varySub;
+            const int32_t vb = api.aclrtMemcpy(plan.bufTblBuf, sizeof(uint64_t), &varyBase, sizeof(uint64_t),
+                                               1 /*H2D*/);
+            if (vb != 0) {
+                printf("[POC][ERROR] vary-wqe bufTbl H2D ret=%d (round %u/%u)\n", vb, r + 1, totalRounds);
+                failed = true;
+                break;
+            }
+            printf("[POC] vary-wqe: round %u/%u uses local sub-region %u/%u (base offset %llu B)\n", r + 1,
+                   totalRounds, r % plan.varyN, plan.varyN, (unsigned long long)(r % plan.varyN) * plan.varySub);
         }
         const int32_t lr = LaunchPocKernel(api, func, plan.blockDim, stream, plan.kargs, plan.argsSize);
         if (lr != 0) {
@@ -707,7 +772,9 @@ int RunRounds(PocDynApi &api, const PocOptions &opt, void *func, void *devBuf, v
             }
         }
     }
-    stats.aggBytes = opt.size * static_cast<uint64_t>(opt.repeats);  // 唯一数据流量：每字节每轮恰好一次
+    // 唯一数据流量：每字节每轮恰好一次；vary-wqe 模式每轮只搬一个子区 → agg = (size/N)×repeats
+    const uint64_t perRoundBytes = (opt.varyWqe != 0) ? (opt.size / opt.varyWqe) : opt.size;
+    stats.aggBytes = perRoundBytes * static_cast<uint64_t>(opt.repeats);
     return 0;
 }
 
@@ -801,8 +868,9 @@ int main(int argc, char **argv)
     }
     const bool isServer = (opt.role == "server");
     const uint64_t salt = isServer ? 0xA5A5A5A5A5A5A5A5ULL : 0x5A5A5A5A5A5A5A5AULL;
-    printf("[POC] role=%s verify=%s size=%llu chunk=%llu device=%d\n", opt.role.c_str(), opt.verify.c_str(),
-           (unsigned long long)opt.size, (unsigned long long)opt.chunk, opt.device);
+    printf("[POC] role=%s verify=%s size=%llu chunk=%llu device=%d%s\n", opt.role.c_str(), opt.verify.c_str(),
+           (unsigned long long)opt.size, (unsigned long long)opt.chunk, opt.device,
+           (opt.varyWqe != 0) ? " (vary-wqe probe)" : "");
 
     PocDynApi api;
     const char *ascendHomeEnv = std::getenv("ASCEND_HOME_PATH");
@@ -1121,7 +1189,18 @@ int main(int argc, char **argv)
                 // 全量数据校验（read 模式：本地是校验方，salt 是 server 的；校验模式下末轮
                 // 从零恢复，全量比对即新鲜性铁证）
                 size_t badIdx = 0;
-                const int chk = CheckBuffer(api, devBuf, opt.size, 0xA5A5A5A5A5A5A5A5ULL, badIdx);
+                uint64_t chkFirstWord = 0;
+                uint64_t chkBytes = opt.size;
+                if (opt.varyWqe != 0) {
+                    // 变-WQE：全量检查的位置锚定在轮换下失效——只全检末轮活动子区
+                    // （期望按窗口内相对字序号，与内核 verify 同锚）；其余轮以内核
+                    // 16 点采样 verify 为闸门
+                    const uint32_t lastRound = opt.warmup + opt.repeats - 1;
+                    const uint64_t sub = opt.size / opt.varyWqe;
+                    chkFirstWord = (lastRound % opt.varyWqe) * sub / sizeof(uint64_t);
+                    chkBytes = sub;
+                }
+                const int chk = CheckBuffer(api, devBuf, chkBytes, 0xA5A5A5A5A5A5A5A5ULL, badIdx, chkFirstWord);
                 // 无论成功失败都通知server，保证远端buffer/channel在client完成读操作前保持存活
                 if (NotifyReadResult(oobFd, chk == 0) != 0) {
                     break;
@@ -1130,8 +1209,9 @@ int main(int argc, char **argv)
                     printf("[POC][RESULT][FAIL] read verify mismatch, chk=%d firstBadWord=%zu\n", chk, badIdx);
                     break;
                 }
-                printf("[POC][RESULT][PASS] read path verified (%llu bytes%s)\n", (unsigned long long)opt.size,
-                       opt.verifyData ? ", data-consistency mode" : "");
+                printf("[POC][RESULT][PASS] read path verified (%llu bytes%s%s)\n", (unsigned long long)chkBytes,
+                       opt.verifyData ? ", data-consistency mode" : "",
+                       (opt.varyWqe != 0) ? ", vary-wqe last-window" : "");
             } else {
                 // 通知 server 校验
                 const char sig = 'R';
