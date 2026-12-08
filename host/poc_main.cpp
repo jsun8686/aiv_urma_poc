@@ -979,24 +979,34 @@ int main(int argc, char **argv)
         printf("[POC] MemImport ok, remote addr=%p size=%llu type=%d\n", remoteMem.addr,
                (unsigned long long)remoteMem.size, static_cast<int>(remoteMem.type));
 
-        // ── 9. 创建 AIV 引擎通道（opt.channels 条，blockDim=通道数） ──
-        HcommChannelDesc chDesc;
-        if (HcommChannelDescInit(&chDesc, 1) != 0) {
-            printf("[POC][ERROR] HcommChannelDescInit failed\n");
+        // ── 9. 创建 AIV 引擎通道（多通道：一次批量创建，通道名按下标对称配对） ──
+        // API 第三参是 channelNum 个 desc 的数组（hcomm_res.h），须逐通道 DescInit 并配
+        // 唯一 channelName（业务匹配标识）；两端按下标生成同名，无需带外交换
+        channelsArr.resize(opt.channels);
+        std::vector<HcommChannelDesc> chDescs(opt.channels);
+        std::vector<std::string> chNames(opt.channels);
+        for (uint32_t i = 0; i < opt.channels; i++) {
+            if (HcommChannelDescInit(&chDescs[i], 1) != 0) {
+                printf("[POC][ERROR] HcommChannelDescInit(%u) failed\n", i);
+                ret = -1;
+                break;
+            }
+            chDescs[i].remoteEndpoint = peerDesc;
+            chDescs[i].notifyNum = 1;
+            chDescs[i].exchangeAllMems = true;  // 两端 endpoint 各只注册 1 块内存
+            chDescs[i].role = isServer ? HCOMM_SOCKET_ROLE_SERVER : HCOMM_SOCKET_ROLE_CLIENT;
+            chDescs[i].port = opt.hcommPort;  // server: 本地监听端口；client: 对端监听端口（两端配同一值）
+            chDescs[i].qos = 0;
+            chNames[i] = "poc_aiv_urma_" + std::to_string(i);
+            chDescs[i].channelName = chNames[i].c_str();
+        }
+        if (ret != 0) {
             break;
         }
-        chDesc.remoteEndpoint = peerDesc;
-        chDesc.notifyNum = 1;
-        chDesc.exchangeAllMems = true;  // 两端 endpoint 各只注册 1 块内存
-        chDesc.role = isServer ? HCOMM_SOCKET_ROLE_SERVER : HCOMM_SOCKET_ROLE_CLIENT;
-        chDesc.port = opt.hcommPort;  // server: 本地监听端口；client: 对端监听端口（两端配同一值）
-        chDesc.qos = 0;
-        chDesc.channelName = "poc_aiv_urma";
 
-        channelsArr.assign(opt.channels, 0);
-        ret = api.HcommChannelCreate(endpoint, COMM_ENGINE_AIV, &chDesc, opt.channels, channelsArr.data());
+        ret = api.HcommChannelCreate(endpoint, COMM_ENGINE_AIV, chDescs.data(), opt.channels, channelsArr.data());
         if (ret != 0 || channelsArr[0] == 0) {
-            printf("[POC][ERROR] HcommChannelCreate(COMM_ENGINE_AIV) ret=%d\n", ret);
+            printf("[POC][ERROR] HcommChannelCreate(COMM_ENGINE_AIV, %u) ret=%d\n", opt.channels, ret);
             break;
         }
         printf("[POC] HcommChannelCreate ok, channels=%u first=0x%llx, polling status ...\n", opt.channels,
