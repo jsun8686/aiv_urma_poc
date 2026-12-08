@@ -66,8 +66,13 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
     TBuf<TPosition::VECOUT> wsBuf;
     st.pipe.InitBuffer(wsBuf, POC_HCOMM_WS_SIZE);
     LocalTensor<uint8_t> ws = wsBuf.Get<uint8_t>();
-    TBuf<TPosition::VECOUT> zeroBuf;        // verify 模式全量清零 staging（仅 verify 模式 InitBuffer）
-    LocalTensor<uint64_t> zeroUb;           // 32KB 零镜像，分块 DataCopy 到本地 slice
+    TBuf<TPosition::VECOUT> zeroBuf;        // verify 模式全量清零 staging（32KB 零镜像）
+    LocalTensor<uint64_t> zeroUb;
+    // 所有 TPipe InitBuffer 必须先于 hcomm.Init 持有 ws：之后追加分配在 CANN 9.1.0 的
+    // AscendC 上疑似重排 UB 池踩掉 hcomm workspace（WQE 黑洞头号嫌疑）；无条件提前
+    // 分配，salt=0 时不用即可（32KB 恒占无害）
+    st.pipe.InitBuffer(zeroBuf, POC_MC_ZERO_BLOCK);
+    zeroUb = zeroBuf.Get<uint64_t>();
 
     Hcomm<COMM_PROTOCOL_UBC_CTP> hcomm;
     int32_t ret = hcomm.Init(ws, POC_HCOMM_WS_SIZE);
@@ -88,8 +93,6 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
     int64_t cZero = 0;
     if (args.isRead != 0 && args.salt != 0) {
         const int64_t tZero0 = AscendC::GetSystemCycle();
-        st.pipe.InitBuffer(zeroBuf, POC_MC_ZERO_BLOCK);
-        zeroUb = zeroBuf.Get<uint64_t>();
         const uint32_t zeroWords = POC_MC_ZERO_BLOCK / sizeof(uint64_t);
         for (uint32_t i = 0; i < zeroWords; i++) {
             zeroUb(i) = 0;

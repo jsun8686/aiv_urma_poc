@@ -59,6 +59,7 @@ struct PocOptions {
     uint32_t repeats = 1;                   // 实验统计：同一内核的下发轮数（稳态值=wall/N）
     uint32_t warmup = 0;                    // 实验统计：计时段前丢弃的热身下发轮数
     bool verifyData = false;                // 数据一致性校验模式：按核均分 + 每轮内核内清零 + 读回校验
+    bool roundSync = false;                 // 逐轮 [launch->sync->D2H->phase 打印]（独立于校验：salt 仍为 0）
 };
 
 void Usage(const char *bin)
@@ -83,7 +84,11 @@ void Usage(const char *bin)
            "                      per-round [zero->launch->sync] when --verify-data is on\n"
            "  --verify-data       data consistency check (read only): in-kernel zero each round,\n"
            "                      kernel read-back verify after Drain; layout is per-core sliced\n"
-           "                      either way (size must divide by channels)\n",
+           "                      either way (size must divide by channels)\n"
+           "  --round-sync        per-round [launch->sync->status] without verify-data: full\n"
+           "                      per-round phase lines on the healthy salt=0 path (steady\n"
+           "                      becomes per-round latency incl. ~10-40us host sync; use\n"
+           "                      without this flag for pipelined back-to-back throughput)\n",
            bin, POC_DEFAULT_OOB_PORT, (unsigned long long)POC_DEFAULT_BUF_SIZE,
            (unsigned long long)POC_DEFAULT_CHUNK, POC_DEFAULT_HCOMM_PORT, 120U);
 }
@@ -131,6 +136,8 @@ int ParseArgs(int argc, char **argv, PocOptions &opt)
             opt.repeats = static_cast<uint32_t>(atoi(next("--repeats")));
         } else if (k == "--verify-data") {
             opt.verifyData = true;
+        } else if (k == "--round-sync") {
+            opt.roundSync = true;
         } else if (k == "--help" || k == "-h") {
             Usage(argv[0]);
             exit(0);
@@ -515,10 +522,12 @@ void SetupLegacyLaunch(const PocOptions &opt, void *devBuf, void *statusBuf, voi
 }
 
 // 统一轮循环：warmup 段丢弃 + timed 段计时。
-//   校验开（roundSync）：逐轮 [下发 -> sync -> D2H 状态 -> 逐核检查]。清零在内核内完成
-//     （MTE3 全量清零本核 slice，fence 后才提交 WQE——替代 host aclrtMemset，其跨引擎
-//     次序未被 fence），新鲜性由内核保证：buffer 含正确数据必为本轮写入；
-//   校验关：warmup 段末一次 sync 丢弃，计时段连发（段首 t0、段末一次 sync）。
+//   逐轮模式（roundSync = --verify-data 或 --round-sync）：逐轮 [下发 -> sync -> D2H 状态
+//     -> 逐核检查]。校验模式清零在内核内完成（MTE3 全量清零本核 slice，fence 后才提交
+//     WQE——替代 host aclrtMemset，其跨引擎次序未被 fence），新鲜性由内核保证：buffer
+//     含正确数据必为本轮写入；--round-sync 单独启用时 salt=0（无清零/校验，走健康路径），
+//     仅取逐轮相位可见性与逐轮延迟口径（steady 含 ~10-40us host sync 往返）；
+//   逐轮关：warmup 段末一次 sync 丢弃，计时段连发（段首 t0、段末一次 sync）。
 // 失败时已打印错误并（read 模式）已通知 server；返回 -1 由调用方退出清理。
 // plan 取非 const 引用：kargs 需以 void* 交给 aclrtLaunchKernelWithHostArgs
 int RunRounds(PocDynApi &api, const PocOptions &opt, void *func, void *devBuf, void *statusBuf, void *stream,
@@ -527,7 +536,9 @@ int RunRounds(PocDynApi &api, const PocOptions &opt, void *func, void *devBuf, v
     (void)devBuf;  // 清零已移入内核（verify 模式），host 不再触碰数据 buffer
     stats.statusSlots.assign(plan.blockDim * 16, 0);
     const uint32_t totalRounds = opt.warmup + opt.repeats;
-    const bool roundSync = opt.verifyData;  // 校验模式逐轮 sync（清零必须落在每轮 launch 前）
+    // 逐轮 [下发 -> sync -> D2H 状态 -> 逐核检查]：校验模式需要（清零必须落在每轮
+    // launch 前、逐轮相位才可见）；--round-sync 独立启用同语义但不开 salt/清零/校验
+    const bool roundSync = opt.verifyData || opt.roundSync;
     bool failed = false;
     uint64_t tSeg0 = 0;  // 连发模式计时段首
     std::vector<double> iterWallUs;
@@ -554,8 +565,8 @@ int RunRounds(PocDynApi &api, const PocOptions &opt, void *func, void *devBuf, v
             return false;
         }
         // 逐轮 phase 打印（原始周期，不除标定频率；含失败轮——先打后检；默认输出，无开关）。
-        // 语义：roundSync（--verify-data）= 严格逐轮；连发 = 仅最近一次 launch 的内核
-        // （各轮共享状态槽，async 连发下只有末次落盘可读）。
+        // 语义：roundSync（--verify-data 或 --round-sync）= 严格逐轮；连发 = 仅最近一次
+        // launch 的内核（各轮共享状态槽，async 连发下只有末次落盘可读）。
         double avg[5] = {0.0, 0.0, 0.0, 0.0, 0.0};  // total/zero/append/commit/drain 核均值
         double vMax = 0.0;                          // verify 核间最大
         for (uint32_t c = 0; c < plan.blockDim; c++) {

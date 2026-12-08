@@ -114,9 +114,12 @@ read 路径（client AIV 内核从 server 拉）：
 - `--repeats N`：计时轮数——**非校验**：连发（计时段首 t0、段末一次 sync，稳态=wall/N，
   per-launch host 开销摊薄）；**校验**：逐轮 [清零→下发→sync→读状态]，steady 按
   min/avg/max 报告；
+- `--round-sync`：独立逐轮模式（不启用 `--verify-data` 的清零/校验，salt=0 健康路径）——
+  每轮都有 phase 行与 `iter` 行，用于逐轮观测（如短路塌缩判别）；**口径注意**：steady
+  变为逐轮延迟（含 ~10-40us host sync 往返），连发流水吞吐口径需关掉此开关；
 - `agg = size × repeats`：**唯一数据流量**（每字节每轮恰好读一次，各核 slice 不重叠）；
 - 逐轮 phase 打印 `round X/N: total/zero/append/commit/drain/verify/wqe cyc`（所有模式
-  **默认输出**：校验模式=严格逐轮；连发=仅最近一次 launch 的内核——各轮共享状态槽）。
+  **默认输出**：逐轮模式=严格逐轮；连发=仅每段最后一轮——各轮共享状态槽）。
 
 **--verify-data**（仅 `--verify read`；perCore=size/channels 需为 32 的倍数——内核清零走
 MTE3 DataCopy 最小粒度 32B；server 侧零改动，单 buffer 一次预填逐轮复用）：
@@ -190,6 +193,7 @@ hcomm.h 未提供）；`hcomm.h` 不随 CANN 9.1.0 包发布，构建依赖独�
 | `HcommEndpointCreate ret!=0` | EID/协议与组网不符：核对 rootinfo 中 EID 归属、两机是否 UB_CTP 互联（PoC 不覆盖 UB_RTP/超节点 PC16 组网） |
 | `channel not ready` | 看 hcomm 日志（`ASCEND_GLOBAL_LOG_LEVEL=0` 前置运行）；核对两端 `--hcomm-port` 一致、server 侧端口可达；`channelName` 两端一致 |
 | `kernel status=0x1xxx` | 低 12 位为内核内错误码段：0x1xx=Init 失败、0x2xx=WriteNbi/ReadNbi 失败（含偏移信息）、0x3xx=Commit 失败、0x4xx=Drain 失败/超时；**0x9xx=verify 读回校验失败**（数据未按期到达/不匹配，内嵌码=首个不匹配采样点序号，word[9] 带实际值取证——全 0=数据没来，旧 pattern=陈旧，其他=损坏） |
+| `--verify-data` 下 WQE 全部"瞬时完成"且数据不搬（drain 塌缩 + gotBad=0x0），去掉即恢复正常 | 嫌疑：hcomm.Init(ws) **之后**追加 `TPipe::InitBuffer` 在 CANN 9.1.0 的 AscendC 上重排 UB 池、踩掉 hcomm workspace。**规矩：所有 TPipe InitBuffer 必须先于 hcomm.Init（先于任何使用）**——本仓内核已按此（zeroBuf 无条件提前分配）；9.3.0-beta.1 上同款后置分配未复现此问题，属版本敏感 |
 | `--channels` 较大（如 48）时 `channel READY` 后立即段错误 | 真因：`HcommChannelGetStatus` 第三参 `statusList` 是 **listNum 长度的逐通道状态数组出参**（`include/hcomm/hcomm_res.h`），轮询处误传单个栈标量地址——hcomm 按 48 通道写 192 B 砸烂调用方栈帧（8 通道仅溢出 28 B 侥幸存活，属潜伏误用）。修法：传足额 `int32_t[channels]` 缓冲，且 READY 判定须**所有**通道 status==0 而非仅第 0 条（本分支已按此实现）。dlsym 指针 typedef 编译期查不出"数组出参传标量"，MemFabric 平移时须人工核对每个出参的数组语义 |
 | `kernel done ..., status=0` | **根因已结案（见下行）**：AIV 核内裸指针标量 GM store 对 host D2H 不可见，kernel 其实执行了但写回读不到。内核按阶段经 UB+DataCopy 回写非 0 标记（0xE1=已入内核、0xE2=Init 成功、0xE3=Nbi 全部入队、0xE4=Commit 成功），host 日志会直接打印阶段解码 |
 | write 校验 FAIL | 降低 `--size/--chunk` 复测；对照 `--verify read` 是否同样失败以区分方向性问题；**先 `npu-smi` 确认两卡空闲**——卡被他者占用时 Commit/Drain 可能返回失败（如 0x3ff），属环境噪声而非链路故障 |
