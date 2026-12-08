@@ -602,6 +602,7 @@ int RunRounds(PocDynApi &api, const PocOptions &opt, void *func, void *devBuf, v
         // launch 的内核（各轮共享状态槽，async 连发下只有末次落盘可读）。
         double avg[5] = {0.0, 0.0, 0.0, 0.0, 0.0};  // total/zero/append/commit/drain 核均值
         double vMax = 0.0;                          // verify 核间最大
+        uint64_t varmAll = 0;                       // verify 救援臂掩码（核间 OR；bit0=arm1 dci，bit1=arm2 MTE2）
         for (uint32_t c = 0; c < plan.blockDim; c++) {
             const uint64_t *w = &stats.statusSlots[c * 16];
             avg[0] += static_cast<double>(w[1]);
@@ -612,22 +613,27 @@ int RunRounds(PocDynApi &api, const PocOptions &opt, void *func, void *devBuf, v
             if (w[7] > vMax) {
                 vMax = static_cast<double>(w[7]);
             }
+            varmAll |= w[11];
         }
         const double n = static_cast<double>(plan.blockDim);
         printf("[POC] round %u/%u (%s): total=%.0f zero=%.0f append=%.0f commit=%.0f drain=%.0f "
-               "verify=%.0f wqe=%llu cyc (avg over %u cores)\n",
+               "verify=%.0f wqe=%llu varm=0x%llx cyc (avg over %u cores)\n",
                round + 1, totalRounds, stage, avg[0] / n, avg[1] / n, avg[2] / n, avg[3] / n, avg[4] / n, vMax,
-               (unsigned long long)stats.statusSlots[6], plan.blockDim);
+               (unsigned long long)stats.statusSlots[6], (unsigned long long)varmAll, plan.blockDim);
         for (uint32_t c = 0; c < plan.blockDim; c++) {
             const uint64_t st0 = stats.statusSlots[c * 16];
             if (st0 != POC_STATUS_OK) {
                 printf("[POC][ERROR] %s round %u core %u status not OK: 0x%llx (%s)\n", stage, round + 1, c,
                        (unsigned long long)st0, DecodeKernelStatus(st0).c_str());
                 if (st0 >= POC_STATUS_FAIL_BASE && (st0 - POC_STATUS_FAIL_BASE) >= 0x900) {
-                    // verify 失败取证：内核带回首个不匹配采样点的实际值
-                    // （全 0=数据没来/被清零；旧 pattern=陈旧；其他=数据损坏）
-                    printf("[POC][ERROR]   verify forensics core %u: mismatch actual value = 0x%llx\n", c,
-                           (unsigned long long)stats.statusSlots[c * 16 + 9]);
+                    // verify 失败取证：内核带回首个不匹配采样点各臂实际值与救援掩码
+                    // （全 0=数据没来/被清零；旧 pattern=陈旧；其他=数据损坏；
+                    //   arm2 有值而 arm0 无=MTE2 路径可见、标量路径不可见）
+                    printf("[POC][ERROR]   verify forensics core %u: arm0=0x%llx mte2=0x%llx varm=0x%llx localBase=0x%llx\n",
+                           c, (unsigned long long)stats.statusSlots[c * 16 + 9],
+                           (unsigned long long)stats.statusSlots[c * 16 + 10],
+                           (unsigned long long)stats.statusSlots[c * 16 + 11],
+                           (unsigned long long)stats.statusSlots[c * 16 + 12]);
                 }
                 return false;
             }

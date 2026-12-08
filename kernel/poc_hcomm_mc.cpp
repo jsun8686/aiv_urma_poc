@@ -18,10 +18,13 @@
  *     内核内 MTE3 以 32KB 分块 DataCopy(UB->GM) 清零本核 slice，fence 保证清零完成
  *     后才提交 WQE——替代 host aclrtMemset（其跨引擎次序未被 fence），清零周期写 word[8]。
  *   数据一致性校验（--verify-data，isRead 且 salt != 0 时启用）：Drain 后对本地 slice
- *     均匀采 16 点 GM 轮询读回（volatile 防编译器外提），期望值 (wordIdx*K)^salt
- *     （与 host FillPattern 同式，K=POC_PATTERN_K），全部命中才算数据到达；等待周期回写
- *     状态槽 word[7]，超时（~500ms）报 0x9xx，失败时首个不匹配点实际值写 word[9]——
- *     用于判别 Drain/CQE 完成语义是否覆盖"数据已写入本地目的地址"。
+ *     均匀采 16 点 GM 轮询读回，期望值 (wordIdx*K)^salt（与 host FillPattern 同式，
+ *     K=POC_PATTERN_K），全部命中才算数据到达。三臂读回定位可见性机制：arm0 裸
+ *     volatile 标量读；arm1 失配时行对齐 dci 后重读；arm2 失配时官方 PollCq 同款
+ *     MTE2 DataCopy 32B 块 + SyncAction 双 fence + UB 读——任一臂命中即通过。
+ *     等待周期回写 word[7]，超时（~500ms）报 0x9xx，失败取证 word[9]=arm0 值/
+ *     word[10]=arm2 值/word[11]=救援臂掩码/word[12]=localBase——用于判别
+ *     Drain/CQE 完成语义与 AIV 读路径的一致性域。
  *   阶段耗时统计（AscendC::GetSystemCycle）：每核状态槽 word[1..9] = total/init/append/
  *   commit/drain 周期数、wqe 数、verify 等待、zero 清零与失败取证（布局见 poc_common.h
  *   尾注），host 侧按 total cycles 对 wall time 自动标定频率后折算各阶段 us 打印。
@@ -143,8 +146,10 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
                 if (off > lastOff) {
                     off = lastOff;
                 }
+                // 官方 CacheWriteThrough 恒在行对齐地址上调用（hcomm_utils.h:135 先对齐
+                // 到行边界再按行步进）；此前 8B 对齐调用可能打偏（对齐差异是 H2 候选之一）
                 DataCacheCleanAndInvalid<uint64_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(
-                    flushGm[off >> 3]);
+                    flushGm[(off & ~63ULL) >> 3]);
             }
         }
         cZero = AscendC::GetSystemCycle() - tZero0;
@@ -200,10 +205,27 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
     // 采样点在核 slice 内均匀分布（8B 对齐）；按核均分布局下，缓冲区相对字序号
     // = (core*size + off)/8，期望值 = (wordIdx*K)^salt（与 host FillPattern 完全同式）。
     // volatile GM 读防止编译器把轮询读外提成单次读。
+    // 三臂读回（Layer 2 可见性定位实验，一次运行出全部答案）：
+    //   arm0 裸 volatile 标量读（基线；官方代码从不这样读引擎写的 GM）；
+    //   arm1 失配时对采样点行对齐 dcci（clean+invalid）后重读——测"首读把陈旧零
+    //        fetch 进 L2 后永远命中"（CQE 先于数据落盘场景，失效强制重取 GM）；
+    //   arm2 失配时官方 PollCq 同款路径：MTE2 DataCopy 32B 块 GM->UB + SyncAction
+    //        双 fence + UB 读（hcomm_aiv_urma.h:342-344）——测"标量读与引擎写
+    //        不同一致性域"。任一臂命中即视为数据到达。
+    // 取证：word[9]=arm0 失配值，word[10]=arm2 失配值，word[11]=救援臂掩码
+    // （bit0=arm1 救活、bit1=arm2 救活，host 逐轮打印），word[12]=本核 localBase
+    // （地址分叉排查）。MTE2 staging 复用 zeroUb 前 32B（zero 阶段已完成；官方
+    // cqeItem_ 同为 VECOUT 位收 MTE2 写）。
     int64_t cVerify = 0;
-    uint64_t gotBad = 0;  // verify 失败取证：首个不匹配采样点的实际值（成功时保持 0）
+    uint64_t gotBad = 0;  // verify 失败取证：首个不匹配采样点 arm0 实际值（成功时保持 0）
+    uint64_t gotM = 0;    // verify 失败取证：同采样点 arm2（MTE2）读到的值
+    uint32_t varm = 0;    // verify 救援臂掩码：bit0=arm1（dci 后重读）救活，bit1=arm2（MTE2）救活
     if (args.isRead != 0 && args.salt != 0 && failCode == 0) {
         const uint64_t lastOff = (args.size >= 8) ? (args.size - 8) : 0;
+        GlobalTensor<uint64_t> probeGm;  // arm2 源：采样点所在 32B 块
+        GlobalTensor<uint64_t> flushGm;  // arm1 行对齐 dcci 操作张量
+        flushGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(args.localBase),
+                                args.size / sizeof(uint64_t));
         const int64_t tVerify0 = AscendC::GetSystemCycle();
         uint32_t kBad = POC_MC_VERIFY_SAMPLES;
         while (true) {
@@ -213,19 +235,40 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
                 if (off > lastOff) {
                     off = lastOff;
                 }
-                const volatile __gm__ uint64_t *slot =
-                    reinterpret_cast<volatile __gm__ uint64_t *>(args.localBase + off);
-                const uint64_t got = *slot;
                 const uint64_t wordIdx = (static_cast<uint64_t>(core) * args.size + off) >> 3;
                 const uint64_t expect = (wordIdx * POC_PATTERN_K) ^ args.salt;
-                if (got != expect) {
-                    kBad = k;
-                    gotBad = got;
-                    break;
+                // arm0：裸 volatile 标量读
+                const volatile __gm__ uint64_t *slot =
+                    reinterpret_cast<volatile __gm__ uint64_t *>(args.localBase + off);
+                if (*slot == expect) {
+                    continue;
                 }
+                // arm1：行对齐 dcci + 重读（此刻行必为 clean——zero 期已失效过、MTE3 不再
+                // 触碰——clean 无回写，不会破坏已落盘数据；安全时机论证见 zero 段注释）
+                DataCacheCleanAndInvalid<uint64_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(
+                    flushGm[(off & ~63ULL) >> 3]);
+                if (*slot == expect) {
+                    varm |= 0x1U;
+                    continue;
+                }
+                // arm2：官方 PollCq 同款 MTE2 DataCopy 32B 块 + 双 fence + UB 读
+                probeGm.SetGlobalBuffer(
+                    reinterpret_cast<__gm__ uint64_t *>(args.localBase + (off & ~31ULL)), 4);
+                SyncAction<HardEvent::S_MTE2>();
+                DataCopy(zeroUb, probeGm, 4);
+                SyncAction<HardEvent::MTE2_S>();
+                const uint64_t got2 = zeroUb[(off & 31ULL) >> 3];
+                if (got2 == expect) {
+                    varm |= 0x2U;
+                    continue;
+                }
+                kBad = k;
+                gotBad = *slot;
+                gotM = got2;
+                break;
             }
             if (kBad == POC_MC_VERIFY_SAMPLES) {
-                break;  // 全部采样点命中：数据已对内核可见
+                break;  // 全部采样点命中（任一臂）：数据已对内核可见
             }
             if (AscendC::GetSystemCycle() - tVerify0 > POC_MC_VERIFY_TIMEOUT_CYC) {
                 break;  // 超时：数据未按期到达
@@ -239,6 +282,8 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
 
     // 阶段统计回写：word[1]=total, [2]=init, [3]=append, [4]=commit, [5]=drain,
     // [6]=wqe 数, [7]=verify 等待, [8]=zero 内核内清零周期, [9]=verify 失败取证值
+    // （arm0）, [10]=verify 失败取证值（arm2 MTE2）, [11]=verify 救援臂掩码（bit0=arm1
+    // 行对齐 dci、bit1=arm2 MTE2）, [12]=本核 localBase
     const int64_t tEnd = AscendC::GetSystemCycle();
     PocStatusSet(st, 1, static_cast<uint64_t>(tEnd - tStart));
     PocStatusSet(st, 2, static_cast<uint64_t>(cInit));
@@ -249,6 +294,9 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
     PocStatusSet(st, 7, static_cast<uint64_t>(cVerify));
     PocStatusSet(st, 8, static_cast<uint64_t>(cZero));
     PocStatusSet(st, 9, gotBad);
+    PocStatusSet(st, 10, gotM);
+    PocStatusSet(st, 11, static_cast<uint64_t>(varm));
+    PocStatusSet(st, 12, args.localBase);
     PocStatusSet(st, 0, (failCode == 0) ? POC_STATUS_OK : (POC_STATUS_FAIL_BASE + failCode));
     PocKernelEpilogue();  // c310 平台收尾约定，所有核无条件执行
 }
