@@ -125,10 +125,28 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
         // AIV 的 L2——陈旧脏零行会遮蔽数据（verify volatile 读出 0）。此刻所有脏行内容
         // =零，clean 回写无害（GM 本来就是零）；失效后 URMA 数据落 GM 不再被遮蔽，
         // verify 读 L2 miss 从 GM 取真数据。时机唯一安全点：只能在 zero 之后——若在
-        // verify 前对脏零行 clean，回写的零会覆盖已落盘的 URMA 数据
+        // verify 前对脏零行 clean，回写的零会覆盖已落盘的 URMA 数据。
+        // dci() 实测无效（整 cache 指令够不到这些 L2 行，保留作 L1 域保险）；有效的
+        // L2 逐行操作是官方 RoCE CacheWriteThrough 内部的 DataCacheCleanAndInvalid
+        // （asc-comm hcomm_utils.h:140 同款）：对 16 个 verify 采样点逐行 clean+invalid，
+        // 采样点公式与 verify 循环逐字一致（含 lastOff 钳位）
 #if defined(__DAV_C310__)
         dci();
 #endif
+        {
+            GlobalTensor<uint64_t> flushGm;
+            flushGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(args.localBase),
+                                    args.size / sizeof(uint64_t));
+            const uint64_t lastOff = (args.size >= 8) ? (args.size - 8) : 0;
+            for (uint32_t k = 0; k < POC_MC_VERIFY_SAMPLES; k++) {
+                uint64_t off = (((k + 1) * args.size) / (POC_MC_VERIFY_SAMPLES + 1)) & ~7ULL;
+                if (off > lastOff) {
+                    off = lastOff;
+                }
+                DataCacheCleanAndInvalid<uint64_t, CacheLine::SINGLE_CACHE_LINE, DcciDst::CACHELINE_OUT>(
+                    flushGm[off >> 3]);
+            }
+        }
         cZero = AscendC::GetSystemCycle() - tZero0;
     }
 
