@@ -226,6 +226,10 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
         GlobalTensor<uint64_t> flushGm;  // arm1 行对齐 dcci 操作张量
         flushGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t *>(args.localBase),
                                 args.size / sizeof(uint64_t));
+        // arm2 UB staging 标量读指针（与 workspace 清零同款 GetPhyAddr 模式；LocalTensor
+        // 的 operator[] 返回视图而非值，不能直接读标量）
+        const __ubuf__ uint64_t *probeUb =
+            reinterpret_cast<const __ubuf__ uint64_t *>(zeroUb.GetPhyAddr());
         const int64_t tVerify0 = AscendC::GetSystemCycle();
         uint32_t kBad = POC_MC_VERIFY_SAMPLES;
         while (true) {
@@ -257,7 +261,7 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
                 SyncAction<HardEvent::S_MTE2>();
                 DataCopy(zeroUb, probeGm, 4);
                 SyncAction<HardEvent::MTE2_S>();
-                const uint64_t got2 = zeroUb[(off & 31ULL) >> 3];
+                const uint64_t got2 = probeUb[(off & 31ULL) >> 3];
                 if (got2 == expect) {
                     varm |= 0x2U;
                     continue;
