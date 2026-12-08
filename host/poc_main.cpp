@@ -581,6 +581,29 @@ int RunRounds(PocDynApi &api, const PocOptions &opt, void *func, void *devBuf, v
             printf("[POC][ERROR] read kernel status ret=%d (%s round %u/%u)\n", m, stage, round + 1, totalRounds);
             return false;
         }
+        // 逐轮 phase 打印（原始周期，不除标定频率；含失败轮——先打后检）：
+        // B/C 判别关键——看第 2 轮起 drain 是塌缩到万级 cyc（引擎对重复 WQE 短路、
+        // 数据不搬，CQ 却报完成）还是维持数据受限量级（数据在搬，清零 fence 不足）
+        if (opt.verifyData) {
+            double avg[5] = {0.0, 0.0, 0.0, 0.0, 0.0};  // total/zero/append/commit/drain 核均值
+            double vMax = 0.0;                          // verify 核间最大
+            for (uint32_t c = 0; c < plan.blockDim; c++) {
+                const uint64_t *w = &stats.statusSlots[c * 16];
+                avg[0] += static_cast<double>(w[1]);
+                avg[1] += static_cast<double>(w[8]);
+                avg[2] += static_cast<double>(w[3]);
+                avg[3] += static_cast<double>(w[4]);
+                avg[4] += static_cast<double>(w[5]);
+                if (w[7] > vMax) {
+                    vMax = static_cast<double>(w[7]);
+                }
+            }
+            const double n = static_cast<double>(plan.blockDim);
+            printf("[POC] round %u/%u (%s): total=%.0f zero=%.0f append=%.0f commit=%.0f drain=%.0f "
+                   "verify=%.0f wqe=%llu cyc (avg over %u cores)\n",
+                   round + 1, totalRounds, stage, avg[0] / n, avg[1] / n, avg[2] / n, avg[3] / n, avg[4] / n, vMax,
+                   (unsigned long long)stats.statusSlots[6], plan.blockDim);
+        }
         for (uint32_t c = 0; c < plan.blockDim; c++) {
             const uint64_t st0 = stats.statusSlots[c * 16];
             if (st0 != POC_STATUS_OK) {
