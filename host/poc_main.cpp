@@ -60,6 +60,7 @@ struct PocOptions {
     uint32_t commitWqe = 32;                // batch 路径每多少次 Nbi 追加做一次 BatchCommit（1..32）
     uint32_t repeats = 1;                   // 实验统计：计时段内同一内核连发次数（末尾一次 sync，稳态值=wall/N）
     uint32_t warmup = 0;                    // 实验统计：计时段前丢弃的热身下发次数（吸收首次物化/调度/内核冷启动）
+    bool verifyData = false;                // 数据一致性校验模式：每核独立切分 + 每轮读前清零 + 内核读回校验
 };
 
 void Usage(const char *bin)
@@ -81,7 +82,9 @@ void Usage(const char *bin)
            "                      classic: Nbi<false> + Commit + Drain\n"
            "  --commit-wqe N      WQEs per BatchCommit in batch mode, 1..32 (default 32)\n"
            "  --warmup N          discarded warm-up launches before timing (default 0)\n"
-           "  --repeats N         back-to-back timed launches, single sync at end (default 1)\n",
+           "  --repeats N         back-to-back timed launches, single sync at end (default 1)\n"
+           "  --verify-data       data-consistency mode (read only): per-core disjoint buffers,\n"
+           "                      zero buffer before each round, kernel read-back check after Drain\n",
            bin, POC_DEFAULT_OOB_PORT, (unsigned long long)POC_DEFAULT_BUF_SIZE,
            (unsigned long long)POC_DEFAULT_CHUNK, POC_DEFAULT_HCOMM_PORT, 120U);
 }
@@ -131,6 +134,8 @@ int ParseArgs(int argc, char **argv, PocOptions &opt)
             opt.warmup = static_cast<uint32_t>(atoi(next("--warmup")));
         } else if (k == "--repeats") {
             opt.repeats = static_cast<uint32_t>(atoi(next("--repeats")));
+        } else if (k == "--verify-data") {
+            opt.verifyData = true;
         } else if (k == "--help" || k == "-h") {
             Usage(argv[0]);
             exit(0);
@@ -182,6 +187,24 @@ int ParseArgs(int argc, char **argv, PocOptions &opt)
     if (opt.warmup > 10000) {
         printf("[POC][ERROR] --warmup must be in 0..10000\n");
         return -1;
+    }
+    if (opt.verifyData) {
+        if (opt.verify != "read") {
+            printf("[POC][ERROR] --verify-data only supports --verify read (client pulls from server)\n");
+            return -1;
+        }
+        if (opt.channels == 1 && opt.api != "batch") {
+            printf("[POC][ERROR] --verify-data requires the poc_hcomm_mc path (--channels > 1 or --api batch)\n");
+            return -1;
+        }
+        if (opt.size % opt.channels != 0) {
+            printf("[POC][ERROR] --verify-data requires --size divisible by --channels (per-core disjoint slice)\n");
+            return -1;
+        }
+        if (opt.size / opt.channels < 8) {
+            printf("[POC][ERROR] --verify-data requires per-core slice >= 8 bytes\n");
+            return -1;
+        }
     }
     return 0;
 }
@@ -238,7 +261,7 @@ void FillPattern(std::vector<uint64_t> &host, uint64_t words, uint64_t salt)
 {
     host.assign(words, 0);
     for (uint64_t i = 0; i < words; i++) {
-        host[i] = (i * 0x9E3779B97F4A7C15ULL) ^ salt;
+        host[i] = (i * POC_PATTERN_K) ^ salt;
     }
 }
 
@@ -252,7 +275,7 @@ int CheckBuffer(PocDynApi &api, void *devBuf, uint64_t size, uint64_t salt, size
     }
     const size_t words = size / sizeof(uint64_t);
     for (size_t i = 0; i < words; i++) {
-        const uint64_t expect = ((uint64_t)i * 0x9E3779B97F4A7C15ULL) ^ salt;
+        const uint64_t expect = (static_cast<uint64_t>(i) * POC_PATTERN_K) ^ salt;
         if (host[i] != expect) {
             firstBadIdx = i;
             printf("[POC][DEBUG] first mismatch at word %zu: actual=0x%016llx expected=0x%016llx\n", i,
@@ -374,7 +397,8 @@ std::string DecodeKernelStatus(uint64_t st)
     }
     if (st >= POC_STATUS_FAIL_BASE) {
         const uint64_t code = st - POC_STATUS_FAIL_BASE;
-        const char *stage = (code >= 0x800) ? "Drain(batchHandle)" : (code >= 0x700) ? "BatchCommit"
+        const char *stage = (code >= 0x900) ? "verify 读回校验（数据未按期到达/不匹配）"
+                          : (code >= 0x800) ? "Drain(batchHandle)" : (code >= 0x700) ? "BatchCommit"
                           : (code >= 0x600) ? "批量 Nbi 追加" : (code >= 0x500) ? "MakeBatchHandle"
                           : (code >= 0x400) ? "Drain" : (code >= 0x300) ? "Commit"
                           : (code >= 0x200) ? "Nbi 分块" : (code >= 0x100) ? "Init" : "?";
@@ -436,6 +460,7 @@ int main(int argc, char **argv)
     void *statusBuf = nullptr;
     void *overflowBuf = nullptr;      // kernel 参数块 overflow 尾槽（8B 设备 buffer）
     void *channelTblBuf = nullptr;    // poc_hcomm_mc：GM 通道句柄表（blockDim*8B）
+    void *bufTblBuf = nullptr;        // poc_hcomm_mc：GM 搬运基址表（blockDim*2*8B，交错 [local,remote]）
     std::vector<uint64_t> channels;   // 通道句柄表（server/client 对称创建，下标即核号）
     EndpointHandle endpoint = nullptr;
     HcommMemHandle memHandle = nullptr;
@@ -727,26 +752,56 @@ int main(int argc, char **argv)
                     }
                     break;
                 }
+                // 搬运基址表下发：交错 [2*core]=本地基址, [2*core+1]=对端基址。verify-data 模式
+                // 每核独立切分（[core*perCore, (core+1)*perCore)，互不重叠）；复制模式全表同值
+                ret = api.aclrtMalloc(&bufTblBuf, opt.channels * 2 * sizeof(uint64_t), 0);
+                if (ret != 0 || bufTblBuf == nullptr) {
+                    printf("[POC][ERROR] aclrtMalloc bufTbl ret=%d\n", ret);
+                    if (opt.verify == "read") {
+                        (void)NotifyReadResult(oobFd, false);
+                    }
+                    break;
+                }
+                const uint64_t perCore = opt.size / opt.channels;
+                std::vector<uint64_t> bufTblHost(opt.channels * 2, 0);
+                for (uint32_t c = 0; c < opt.channels; c++) {
+                    if (opt.verifyData) {
+                        bufTblHost[c * 2] = reinterpret_cast<uint64_t>(devBuf) + c * perCore;
+                        bufTblHost[c * 2 + 1] = reinterpret_cast<uint64_t>(remoteMem.addr) + c * perCore;
+                    } else {
+                        bufTblHost[c * 2] = reinterpret_cast<uint64_t>(devBuf);
+                        bufTblHost[c * 2 + 1] = reinterpret_cast<uint64_t>(remoteMem.addr);
+                    }
+                }
+                ret = api.aclrtMemcpy(bufTblBuf, opt.channels * 2 * sizeof(uint64_t), bufTblHost.data(),
+                                      opt.channels * 2 * sizeof(uint64_t), 1 /*H2D*/);
+                if (ret != 0) {
+                    printf("[POC][ERROR] bufTbl H2D ret=%d\n", ret);
+                    if (opt.verify == "read") {
+                        (void)NotifyReadResult(oobFd, false);
+                    }
+                    break;
+                }
                 blockDim = opt.channels;
                 const uint64_t commitWqe = (opt.api == "batch") ? opt.commitWqe : 0;
                 const uint64_t isRead = (opt.verify == "read") ? 1 : 0;
-                // 参数拍平为 8 个 uint64（与 kernel 签名一致）+ 8B overflow 尾槽 = 72B，
-                // 与 fatbin __CCE_KernelArgSize NOTE 口径对齐
+                // 参数拍平为 8 个 uint64（channelTbl/bufTbl/ioBytes/chunk/commitWqe/isRead/status/salt，
+                // 与 kernel 签名一致）+ 8B overflow 尾槽 = 72B，与 fatbin __CCE_KernelArgSize NOTE 口径对齐
                 kargs[0] = reinterpret_cast<uint64_t>(channelTblBuf);
-                kargs[1] = reinterpret_cast<uint64_t>(devBuf);
-                kargs[2] = reinterpret_cast<uint64_t>(remoteMem.addr);
-                kargs[3] = opt.size;
-                kargs[4] = opt.chunk;
-                kargs[5] = commitWqe;
-                kargs[6] = isRead;
-                kargs[7] = reinterpret_cast<uint64_t>(statusBuf);
+                kargs[1] = reinterpret_cast<uint64_t>(bufTblBuf);
+                kargs[2] = opt.verifyData ? perCore : opt.size;
+                kargs[3] = opt.chunk;
+                kargs[4] = commitWqe;
+                kargs[5] = isRead;
+                kargs[6] = reinterpret_cast<uint64_t>(statusBuf);
+                kargs[7] = opt.verifyData ? 0xA5A5A5A5A5A5A5A5ULL : 0;  // server 侧 pattern 盐（0=关闭校验）
                 kargs[8] = reinterpret_cast<uint64_t>(overflowBuf);
-                printf("[POC] launch args(mc): tbl=%#llx local=%#llx remote=%#llx size=%llu chunk=%llu "
-                       "commitWqe=%llu isRead=%llu status=%#llx blocks=%u\n",
-                       (unsigned long long)kargs[0], (unsigned long long)kargs[1],
-                       (unsigned long long)kargs[2], (unsigned long long)kargs[3],
-                       (unsigned long long)kargs[4], (unsigned long long)kargs[5],
-                       (unsigned long long)kargs[6], (unsigned long long)kargs[7], blockDim);
+                printf("[POC] launch args(mc): chTbl=%#llx bufTbl=%#llx ioBytes=%llu chunk=%llu commitWqe=%llu "
+                       "isRead=%llu status=%#llx salt=%#llx verify=%u blocks=%u\n",
+                       (unsigned long long)kargs[0], (unsigned long long)kargs[1], (unsigned long long)kargs[2],
+                       (unsigned long long)kargs[3], (unsigned long long)kargs[4], (unsigned long long)kargs[5],
+                       (unsigned long long)kargs[6], (unsigned long long)kargs[7],
+                       opt.verifyData ? 1u : 0u, blockDim);
             } else {
                 funcName = (opt.verify == "write") ? "poc_hcomm_write" : "poc_hcomm_read";
                 // 参数拍平为 6 个 uint64（与 kernel 签名一致）+ 8B overflow 尾槽 = 56B
@@ -770,72 +825,157 @@ int main(int argc, char **argv)
                 break;
             }
 
-            // ── 实验统计模式：warmup 丢弃段 + repeats 连发计时段 ──
-            // 单次 launch 无法摊销固定开销（LAZY_LOAD 首次物化/下发调度/内核内冷启动），
-            // warmup 段专门吸收首次成本；计时段 N 次连发 + 末尾一次 sync，把 per-launch
-            // host 开销摊薄到 enqueue 级，稳态值 = wall/N。warmup=0 且 repeats=1 即旧行为。
+            // ── 下发循环（两种口径） ──
+            // 默认（复制/统计模式）：warmup 丢弃段 + repeats 连发计时段（末尾一次 sync），
+            //   稳态值 = wall/N；单次 launch 无法摊销固定开销（LAZY_LOAD 首次物化/调度/内核
+            //   冷启动），warmup 段专门吸收，计时段把 per-launch host 开销摊薄到 enqueue 级。
+            // verify-data 模式：逐轮 [同步清零 -> 下发 -> sync -> 读状态]，清零不计时——
+            //   读前清零保证新鲜性：buffer 若含正确数据必为本轮写入（陈旧/缓存遗留必然暴露）。
             const size_t argsSize = sizeof(uint64_t) * (useMc ? 9 : 7);
-            bool launchFailed = false;
-            for (uint32_t i = 0; i < opt.warmup; i++) {
-                ret = LaunchPocKernel(api, func, blockDim, stream, kargs, argsSize);
-                if (ret != 0) {
-                    printf("[POC][ERROR] aclrtLaunchKernelWithHostArgs(%s) ret=%d (warmup %u/%u)\n", funcName, ret,
-                           i + 1, opt.warmup);
-                    launchFailed = true;
-                    break;
-                }
-            }
-            if (!launchFailed && opt.warmup > 0) {
-                ret = api.aclrtSynchronizeStream(stream);
-                if (ret != 0) {
-                    printf("[POC][ERROR] warmup SynchronizeStream ret=%d\n", ret);
-                    launchFailed = true;
-                }
-            }
-            if (launchFailed) {
-                if (opt.verify == "read") {
-                    (void)NotifyReadResult(oobFd, false);
-                }
-                break;
-            }
-            if (opt.warmup > 0) {
-                printf("[POC] warmup %u launch(es) done (discarded)\n", opt.warmup);
-            }
-
-            const uint64_t t0 = PocNowUs();
-            for (uint32_t i = 0; i < opt.repeats; i++) {
-                ret = LaunchPocKernel(api, func, blockDim, stream, kargs, argsSize);
-                if (ret != 0) {
-                    printf("[POC][ERROR] aclrtLaunchKernelWithHostArgs(%s) ret=%d (timed %u/%u)\n", funcName, ret,
-                           i + 1, opt.repeats);
-                    launchFailed = true;
-                    break;
-                }
-            }
-            if (!launchFailed) {
-                ret = api.aclrtSynchronizeStream(stream);
-                if (ret != 0) {
-                    printf("[POC][ERROR] SynchronizeStream ret=%d\n", ret);
-                    launchFailed = true;
-                }
-            }
-            if (launchFailed) {
-                if (opt.verify == "read") {
-                    (void)NotifyReadResult(oobFd, false);
-                }
-                break;
-            }
-            const uint64_t t1 = PocNowUs();
-
             std::vector<uint64_t> statusSlots(blockDim * 8, 0);
-            ret = api.aclrtMemcpy(statusSlots.data(), statusSlots.size() * sizeof(uint64_t), statusBuf,
-                                  statusSlots.size() * sizeof(uint64_t), 2 /*D2H*/);
-            if (ret != 0) {
-                printf("[POC][ERROR] read kernel status ret=%d\n", ret);
-                if (opt.verify == "read") {
-                    (void)NotifyReadResult(oobFd, false);
+            std::vector<double> iterWallUs;    // verify 模式：逐轮计时墙钟
+            std::vector<double> iterVerifyCyc; // verify 模式：逐轮 verify 等待周期（核间最大）
+            uint64_t wallUs = 0;
+            double steadyUs = 0.0;
+            uint64_t aggBytes = 0;
+            bool launchFailed = false;
+            if (opt.verifyData) {
+                const uint32_t totalRounds = opt.warmup + opt.repeats;
+                for (uint32_t r = 0; r < totalRounds && !launchFailed; r++) {
+                    ret = api.aclrtMemset(devBuf, opt.size, 0, opt.size);  // 同步清零，不计时
+                    if (ret != 0) {
+                        printf("[POC][ERROR] aclrtMemset(0) ret=%d (round %u/%u)\n", ret, r + 1, totalRounds);
+                        launchFailed = true;
+                        break;
+                    }
+                    const bool timed = (r >= opt.warmup);
+                    const uint64_t t0 = timed ? PocNowUs() : 0;
+                    ret = LaunchPocKernel(api, func, blockDim, stream, kargs, argsSize);
+                    if (ret != 0) {
+                        printf("[POC][ERROR] aclrtLaunchKernelWithHostArgs(%s) ret=%d (round %u/%u)\n", funcName, ret,
+                               r + 1, totalRounds);
+                        launchFailed = true;
+                        break;
+                    }
+                    ret = api.aclrtSynchronizeStream(stream);
+                    if (ret != 0) {
+                        printf("[POC][ERROR] SynchronizeStream ret=%d (round %u/%u)\n", ret, r + 1, totalRounds);
+                        launchFailed = true;
+                        break;
+                    }
+                    const uint64_t t1 = timed ? PocNowUs() : 0;
+                    ret = api.aclrtMemcpy(statusSlots.data(), statusSlots.size() * sizeof(uint64_t), statusBuf,
+                                          statusSlots.size() * sizeof(uint64_t), 2 /*D2H*/);
+                    if (ret != 0) {
+                        printf("[POC][ERROR] read kernel status ret=%d (round %u/%u)\n", ret, r + 1, totalRounds);
+                        launchFailed = true;
+                        break;
+                    }
+                    // 逐轮内核状态检查（含 verify 0x9xx）：失败当场定位哪一轮哪一核
+                    for (uint32_t c = 0; c < blockDim; c++) {
+                        if (statusSlots[c * 8] != POC_STATUS_OK) {
+                            printf("[POC][ERROR] round %u core %u status not OK: 0x%llx (%s)\n", r + 1, c,
+                                   (unsigned long long)statusSlots[c * 8],
+                                   DecodeKernelStatus(statusSlots[c * 8]).c_str());
+                            launchFailed = true;
+                            break;
+                        }
+                    }
+                    if (launchFailed) {
+                        break;
+                    }
+                    if (timed) {
+                        double vMax = 0.0;
+                        for (uint32_t c = 0; c < blockDim; c++) {
+                            const double v = static_cast<double>(statusSlots[c * 8 + 7]);
+                            if (v > vMax) {
+                                vMax = v;
+                            }
+                        }
+                        iterWallUs.push_back(static_cast<double>(t1 - t0));
+                        iterVerifyCyc.push_back(vMax);
+                        printf("[POC] iter %u/%u: wall=%llu us, verify-wait(max over cores)=%llu cyc\n",
+                               r + 1 - opt.warmup, opt.repeats, (unsigned long long)(t1 - t0),
+                               (unsigned long long)vMax);
+                    }
                 }
-                break;
+                if (launchFailed) {
+                    if (opt.verify == "read") {
+                        (void)NotifyReadResult(oobFd, false);
+                    }
+                    break;
+                }
+                double sumW = 0.0;
+                for (double w : iterWallUs) {
+                    sumW += w;
+                }
+                wallUs = static_cast<uint64_t>(sumW);
+                steadyUs = iterWallUs.empty() ? 0.0 : (sumW / iterWallUs.size());
+                aggBytes = opt.size * static_cast<uint64_t>(opt.repeats);  // 每字节每轮恰好读一次
+            } else {
+                for (uint32_t i = 0; i < opt.warmup; i++) {
+                    ret = LaunchPocKernel(api, func, blockDim, stream, kargs, argsSize);
+                    if (ret != 0) {
+                        printf("[POC][ERROR] aclrtLaunchKernelWithHostArgs(%s) ret=%d (warmup %u/%u)\n", funcName, ret,
+                               i + 1, opt.warmup);
+                        launchFailed = true;
+                        break;
+                    }
+                }
+                if (!launchFailed && opt.warmup > 0) {
+                    ret = api.aclrtSynchronizeStream(stream);
+                    if (ret != 0) {
+                        printf("[POC][ERROR] warmup SynchronizeStream ret=%d\n", ret);
+                        launchFailed = true;
+                    }
+                }
+                if (launchFailed) {
+                    if (opt.verify == "read") {
+                        (void)NotifyReadResult(oobFd, false);
+                    }
+                    break;
+                }
+                if (opt.warmup > 0) {
+                    printf("[POC] warmup %u launch(es) done (discarded)\n", opt.warmup);
+                }
+
+                const uint64_t t0 = PocNowUs();
+                for (uint32_t i = 0; i < opt.repeats; i++) {
+                    ret = LaunchPocKernel(api, func, blockDim, stream, kargs, argsSize);
+                    if (ret != 0) {
+                        printf("[POC][ERROR] aclrtLaunchKernelWithHostArgs(%s) ret=%d (timed %u/%u)\n", funcName, ret,
+                               i + 1, opt.repeats);
+                        launchFailed = true;
+                        break;
+                    }
+                }
+                if (!launchFailed) {
+                    ret = api.aclrtSynchronizeStream(stream);
+                    if (ret != 0) {
+                        printf("[POC][ERROR] SynchronizeStream ret=%d\n", ret);
+                        launchFailed = true;
+                    }
+                }
+                if (launchFailed) {
+                    if (opt.verify == "read") {
+                        (void)NotifyReadResult(oobFd, false);
+                    }
+                    break;
+                }
+                const uint64_t t1 = PocNowUs();
+
+                ret = api.aclrtMemcpy(statusSlots.data(), statusSlots.size() * sizeof(uint64_t), statusBuf,
+                                      statusSlots.size() * sizeof(uint64_t), 2 /*D2H*/);
+                if (ret != 0) {
+                    printf("[POC][ERROR] read kernel status ret=%d\n", ret);
+                    if (opt.verify == "read") {
+                        (void)NotifyReadResult(oobFd, false);
+                    }
+                    break;
+                }
+                wallUs = t1 - t0;
+                steadyUs = static_cast<double>(wallUs) / opt.repeats;  // repeats >= 1，解析处已保证
+                aggBytes = opt.size * blockDim * static_cast<uint64_t>(opt.repeats);
             }
             uint32_t badCore = blockDim;
             for (uint32_t c = 0; c < blockDim; c++) {
@@ -844,17 +984,36 @@ int main(int argc, char **argv)
                     break;
                 }
             }
-            const uint64_t wallUs = t1 - t0;
-            const double steadyUs = static_cast<double>(wallUs) / opt.repeats;  // repeats >= 1，解析处已保证
-            const uint64_t aggBytes = opt.size * blockDim * static_cast<uint64_t>(opt.repeats);
-            printf("[POC] kernel done in %llu us (repeats=%u, steady=%.1f us/iter), agg=%llu bytes, bw=%.1f GB/s, "
-                   "cores=%u%s\n",
-                   (unsigned long long)wallUs, opt.repeats, steadyUs, (unsigned long long)aggBytes,
-                   (wallUs > 0) ? (static_cast<double>(aggBytes) / wallUs / 1000.0) : 0.0,
-                   blockDim, (badCore == blockDim) ? " all OK" : "");
+            if (opt.verifyData) {
+                double wMin = 0.0;
+                double wMax = 0.0;
+                if (!iterWallUs.empty()) {
+                    wMin = wMax = iterWallUs[0];
+                    for (double w : iterWallUs) {
+                        if (w < wMin) {
+                            wMin = w;
+                        }
+                        if (w > wMax) {
+                            wMax = w;
+                        }
+                    }
+                }
+                printf("[POC] kernel done in %llu us (repeats=%u, steady avg=%.1f/min=%.1f/max=%.1f us/iter), "
+                       "agg=%llu bytes, bw(avg)=%.1f GB/s, cores=%u%s\n",
+                       (unsigned long long)wallUs, opt.repeats, steadyUs, wMin, wMax, (unsigned long long)aggBytes,
+                       (wallUs > 0) ? (static_cast<double>(aggBytes) / wallUs / 1000.0) : 0.0,
+                       blockDim, (badCore == blockDim) ? " all OK" : "");
+            } else {
+                printf("[POC] kernel done in %llu us (repeats=%u, steady=%.1f us/iter), agg=%llu bytes, bw=%.1f GB/s, "
+                       "cores=%u%s\n",
+                       (unsigned long long)wallUs, opt.repeats, steadyUs, (unsigned long long)aggBytes,
+                       (wallUs > 0) ? (static_cast<double>(aggBytes) / wallUs / 1000.0) : 0.0,
+                       blockDim, (badCore == blockDim) ? " all OK" : "");
+            }
             if (useMc) {
-                // 阶段耗时统计：kernel 每核回写 word[1..6]=total/init/append/commit/drain 周期数与 wqe 数
-                // （连发模式下为最后一遍回放的计数），标定分母用稳态单次耗时（wall/repeats）
+                // 阶段耗时统计：kernel 每核回写 word[1..7]=total/init/append/commit/drain 周期数、
+                // wqe 数与 verify 等待（连发/逐轮模式下均为最后一遍回放的计数），
+                // 标定分母用稳态单次耗时（wall/repeats）
                 uint64_t totCyc = 0;
                 for (uint32_t c = 0; c < blockDim; c++) {
                     totCyc += statusSlots[c * 8 + 1];
@@ -867,25 +1026,41 @@ int main(int argc, char **argv)
                         : 1.0;  // 无有效计数时退化为 1.0 防除零，数值仅作占位
                 const double mhz = impliedMhz > 0.0 ? impliedMhz : 1.0;
                 printf("[POC] phase timing (implied core clock %.0f MHz; cells are cycles/us):\n", impliedMhz);
-                printf("[POC] %4s %14s %14s %14s %14s %14s %9s %11s\n", "core", "total", "init",
-                       "append(sqe)", "commit", "drain(cq)", "wqe", "append ns/wqe");
-                double sum[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
+                printf("[POC] %4s %14s %14s %14s %14s %14s %14s %9s %11s\n", "core", "total", "init",
+                       "append(sqe)", "commit", "drain(cq)", "verify(cq)", "wqe", "append ns/wqe");
+                double sum[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
                 for (uint32_t c = 0; c < blockDim; c++) {
                     const uint64_t *w = &statusSlots[c * 8];
                     const double appNs = (w[6] > 0)
                         ? static_cast<double>(w[3]) / mhz * 1000.0 / static_cast<double>(w[6]) : 0.0;
-                    printf("[POC] %4u %7llu/%6.1f %7llu/%6.1f %7llu/%6.1f %7llu/%6.1f %7llu/%6.1f %9llu %11.1f\n",
+                    printf("[POC] %4u %7llu/%6.1f %7llu/%6.1f %7llu/%6.1f %7llu/%6.1f %7llu/%6.1f %7llu/%6.1f "
+                           "%9llu %11.1f\n",
                            c, (unsigned long long)w[1], w[1] / mhz, (unsigned long long)w[2], w[2] / mhz,
                            (unsigned long long)w[3], w[3] / mhz, (unsigned long long)w[4], w[4] / mhz,
-                           (unsigned long long)w[5], w[5] / mhz, (unsigned long long)w[6], appNs);
+                           (unsigned long long)w[5], w[5] / mhz, (unsigned long long)w[7], w[7] / mhz,
+                           (unsigned long long)w[6], appNs);
                     for (int k = 0; k < 5; k++) {
                         sum[k] += static_cast<double>(w[1 + k]);
                     }
+                    sum[5] += static_cast<double>(w[7]);
                 }
-                printf("[POC] %4s %7.0f/%6.1f %7.0f/%6.1f %7.0f/%6.1f %7.0f/%6.1f %7.0f/%6.1f\n", "avg",
+                printf("[POC] %4s %7.0f/%6.1f %7.0f/%6.1f %7.0f/%6.1f %7.0f/%6.1f %7.0f/%6.1f %7.0f/%6.1f\n", "avg",
                        sum[0] / blockDim, sum[0] / blockDim / mhz, sum[1] / blockDim, sum[1] / blockDim / mhz,
                        sum[2] / blockDim, sum[2] / blockDim / mhz, sum[3] / blockDim, sum[3] / blockDim / mhz,
-                       sum[4] / blockDim, sum[4] / blockDim / mhz);
+                       sum[4] / blockDim, sum[4] / blockDim / mhz, sum[5] / blockDim, sum[5] / blockDim / mhz);
+                if (opt.verifyData && !iterVerifyCyc.empty()) {
+                    double vSum = 0.0;
+                    double vMax = 0.0;
+                    for (double v : iterVerifyCyc) {
+                        vSum += v;
+                        if (v > vMax) {
+                            vMax = v;
+                        }
+                    }
+                    printf("[POC] verify-wait: avg=%.1f us, max=%.1f us (每轮取核间最大，@implied clock；\n"
+                           "       判读：≈0=Drain 时数据已落；大=CQE 完成不含数据落盘，真带宽≈size/(drain+verify))\n",
+                           vSum / iterVerifyCyc.size() / mhz, vMax / mhz);
+                }
             }
             if (badCore != blockDim) {
                 printf("[POC][ERROR] core %u status not OK: 0x%llx (%s)\n", badCore,
@@ -909,7 +1084,9 @@ int main(int argc, char **argv)
                     printf("[POC][RESULT][FAIL] read verify mismatch, chk=%d firstBadWord=%zu\n", chk, badIdx);
                     break;
                 }
-                printf("[POC][RESULT][PASS] read path verified (%llu bytes)\n", (unsigned long long)opt.size);
+                printf("[POC][RESULT][PASS] read path verified (%llu bytes%s)\n", (unsigned long long)opt.size,
+                       opt.verifyData ? ", data-consistency mode: per-round zeroed + per-core slices + read-back"
+                                      : "");
             } else {
                 // 通知 server 校验
                 const char sig = 'R';
@@ -987,6 +1164,9 @@ int main(int argc, char **argv)
     }
     if (channelTblBuf != nullptr) {
         (void)api.aclrtFree(channelTblBuf);
+    }
+    if (bufTblBuf != nullptr) {
+        (void)api.aclrtFree(bufTblBuf);
     }
     if (devBuf != nullptr) {
         (void)api.aclrtFree(devBuf);

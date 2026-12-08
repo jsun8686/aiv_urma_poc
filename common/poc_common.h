@@ -41,17 +41,23 @@ constexpr uint64_t POC_STAGE_BATCH_OK = 0xE5;   // batch 路径 MakeBatchHandle 
 // poc_hcomm_mc（多通道批量摸底 kernel）下传参数；commitWqe==0 走 classic 路径，>0 走 batch 路径
 struct PocMcKernelArgs {
     uint64_t channel;     // 本核绑定的 ChannelHandle（host 经 GM channelTbl 按下标下发）
-    uint64_t localAddr;   // 本端 GM buffer 地址
-    uint64_t remoteAddr;  // 对端 GM buffer 地址（HcommMemImport 得到的 remoteMem.addr）
-    uint64_t size;        // 单核搬运总字节数（各核相同）
+    uint64_t localBase;   // 本核搬运基址-本地（host 经 GM bufTbl[2*core] 下发，各核独立）
+    uint64_t remoteBase;  // 本核搬运基址-对端（GM bufTbl[2*core+1]；read=远端源，write=远端目的）
+    uint64_t size;        // 单核搬运总字节数（各核相同；verify-data 模式为 size/channels）
     uint64_t chunkSize;   // 每次 Nbi 的分块字节数（batch 路径受 uint32_t len 约束）
     uint64_t commitWqe;   // batch 路径每多少次追加做一次 BatchCommit；0 = classic 路径
     uint64_t isRead;      // 1=对端->本地（ReadNbi），0=本地->对端（WriteNbi）
     uint64_t statusAddr;  // 本核状态槽基址（host 分配 blockDim*64B，每核 64B 槽）
+    uint64_t salt;        // 数据校验盐：0=关闭校验；非 0 时 Drain 后对本地 slice 采样轮询校验
 };
 
 constexpr uint32_t POC_MC_BATCH_BUF_SIZE = 2048;   // 批量 WQE 准备缓冲：32 WQEBB，与 hcomm 批量路径对齐
 constexpr uint32_t POC_MC_BATCH_WQEBB_MAX = POC_MC_BATCH_BUF_SIZE / 64;  // 单批最大 WQE 数（每 WQEBB 64B）
+
+// --verify-data（数据一致性校验）模式共用常量
+constexpr uint64_t POC_PATTERN_K = 0x9E3779B97F4A7C15ULL;  // FillPattern 乘子（host/内核共用）
+constexpr uint32_t POC_MC_VERIFY_SAMPLES = 16;             // 每核 slice 的读回采样点数
+constexpr uint64_t POC_MC_VERIFY_TIMEOUT_CYC = 500000000ULL;  // 采样轮询超时（计数器 ~1GHz，约 500ms）
 
 // 默认参数
 constexpr uint64_t POC_DEFAULT_BUF_SIZE = 1ULL << 20;  // 1MB

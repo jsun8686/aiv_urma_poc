@@ -11,13 +11,18 @@
  *
  * AIV 多通道批量接口摸底 kernel（A5 / dav-3510，fatbin 设备侧编译单元）。
  *   blockDim == 通道数：每个 AIV 核绑定一条独立通道（host 侧 channelTbl 按下标一一对应），
- *   各核并行以对端 GM <-> 本地 GM 搬运 ioBytes 字节，逐核独立状态槽回写。
+ *   搬运基址经 GM bufTbl 交错下发（[2*core]=本地，[2*core+1]=对端）：复制模式全表同值，
+ *   --verify-data 模式各核独立切分（每核 size/channels，互不重叠），内核对两者无感知差异。
  *   两种提交模式（由 commitWqe 选择）：
  *     commitWqe == 0：classic 路径，Nbi<false> 攒 WQE + 一次 Commit + Drain；
  *     commitWqe >  0：batch 路径，MakeBatchHandle + Nbi(batchHandle) 追加，
  *                    每 commitWqe 个 WQE 一次 BatchCommit，收尾 Drain(batchHandle)。
+ *   数据一致性校验（--verify-data，isRead 且 salt != 0 时启用）：Drain 后对本地 slice
+ *     均匀采 16 点 GM 轮询读回（volatile 防编译器外提），期望值 (wordIdx*K)^salt，
+ *     全部命中才算数据到达；等待周期回写状态槽 word[7]，超时（~500ms）报 0x9xx——
+ *     用于判别 Drain/CQE 完成语义是否覆盖"数据已写入本地目的地址"。
  *   阶段耗时统计（AscendC::GetSystemCycle，与生产 HCCL AIV 代码同款接口）：
- *     每核状态槽 word[1..6] = total/init/append/commit/drain 周期数与 WQE 数，
+ *     每核状态槽 word[1..7] = total/init/append/commit/drain 周期数、WQE 数与 verify 等待，
  *     host 侧按 total cycles 对 wall time 自动标定频率后折算各阶段 us 打印。
  * 单文件单 kernel（工具链约束），公共辅助在 poc_kernel_common.h。
  */
@@ -25,22 +30,26 @@
 #include "poc_kernel_common.h"
 
 // 参数拍平为标量（同 poc_hcomm_write.cpp：bisheng 会把 by-value 结构体参数降级为指针传递）
-extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t localAddr,
-                                                   uint64_t remoteAddr, uint64_t ioBytes,
-                                                   uint64_t chunkSize, uint64_t commitWqe,
-                                                   uint64_t isRead, uint64_t statusAddr)
+extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t bufTbl, uint64_t ioBytes,
+                                                    uint64_t chunkSize, uint64_t commitWqe,
+                                                    uint64_t isRead, uint64_t statusAddr, uint64_t salt)
 {
     const uint32_t core = GetBlockIdx();
     const uint64_t channel = *reinterpret_cast<__gm__ const uint64_t *>(channelTbl + core * sizeof(uint64_t));
+    // bufTbl 交错布局：[2*core]=本地基址，[2*core+1]=对端基址
+    const uint64_t localBase = *reinterpret_cast<__gm__ const uint64_t *>(bufTbl + core * 2 * sizeof(uint64_t));
+    const uint64_t remoteBase =
+        *reinterpret_cast<__gm__ const uint64_t *>(bufTbl + (core * 2 + 1) * sizeof(uint64_t));
     PocMcKernelArgs args {};
     args.channel = channel;
-    args.localAddr = localAddr;
-    args.remoteAddr = remoteAddr;
+    args.localBase = localBase;
+    args.remoteBase = remoteBase;
     args.size = ioBytes;
     args.chunkSize = chunkSize;
     args.commitWqe = commitWqe;
     args.isRead = isRead;
     args.statusAddr = statusAddr + static_cast<uint64_t>(core) * 64;  // 每核独立 64B 状态槽
+    args.salt = salt;
 
     PocStatusWriter st;
     PocStatusInit(st, args.statusAddr);
@@ -82,10 +91,10 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
         uint64_t offset = 0;
         while (offset < args.size) {
             const uint64_t cur = (args.size - offset < chunk) ? (args.size - offset) : chunk;
-            GM_ADDR dst = args.isRead ? reinterpret_cast<GM_ADDR>(args.localAddr + offset)
-                                      : reinterpret_cast<GM_ADDR>(args.remoteAddr + offset);
-            GM_ADDR src = args.isRead ? reinterpret_cast<GM_ADDR>(args.remoteAddr + offset)
-                                      : reinterpret_cast<GM_ADDR>(args.localAddr + offset);
+            GM_ADDR dst = args.isRead ? reinterpret_cast<GM_ADDR>(args.localBase + offset)
+                                       : reinterpret_cast<GM_ADDR>(args.remoteBase + offset);
+            GM_ADDR src = args.isRead ? reinterpret_cast<GM_ADDR>(args.remoteBase + offset)
+                                       : reinterpret_cast<GM_ADDR>(args.localBase + offset);
             if (args.isRead) {
                 ret = hcomm.template ReadNbi<false>(args.channel, dst, src, cur);
             } else {
@@ -127,10 +136,10 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
         uint32_t pending = 0;
         while (offset < args.size && failCode == 0) {
             const uint64_t cur = (args.size - offset < chunk) ? (args.size - offset) : chunk;
-            GM_ADDR dst = args.isRead ? reinterpret_cast<GM_ADDR>(args.localAddr + offset)
-                                      : reinterpret_cast<GM_ADDR>(args.remoteAddr + offset);
-            GM_ADDR src = args.isRead ? reinterpret_cast<GM_ADDR>(args.remoteAddr + offset)
-                                      : reinterpret_cast<GM_ADDR>(args.localAddr + offset);
+            GM_ADDR dst = args.isRead ? reinterpret_cast<GM_ADDR>(args.localBase + offset)
+                                       : reinterpret_cast<GM_ADDR>(args.remoteBase + offset);
+            GM_ADDR src = args.isRead ? reinterpret_cast<GM_ADDR>(args.remoteBase + offset)
+                                       : reinterpret_cast<GM_ADDR>(args.localBase + offset);
             // 批量接口 len 为 uint32_t，host 侧已约束 chunk <= UINT32_MAX
             if (args.isRead) {
                 ret = hcomm.ReadNbi(bh, dst, src, static_cast<uint32_t>(cur));
@@ -175,7 +184,47 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
         }
     }
 
-    // 阶段统计回写：word[1]=total, [2]=init, [3]=append, [4]=commit, [5]=drain, [6]=wqe 数
+    // ── verify 读回校验（--verify-data）：Drain 后轮询本地 slice 采样点直至数据到达 ──
+    // 采样点在核 slice 内均匀分布（8B 对齐）；甲方案连续切分布局下，缓冲区相对字序号
+    // = (core*size + off)/8，期望值 = (wordIdx*K)^salt（与 host FillPattern 完全同式）。
+    // volatile GM 读防止编译器把轮询读外提成单次读。
+    int64_t cVerify = 0;
+    if (args.isRead != 0 && args.salt != 0 && failCode == 0) {
+        const uint64_t lastOff = (args.size >= 8) ? (args.size - 8) : 0;
+        const int64_t tVerify0 = AscendC::GetSystemCycle();
+        uint32_t kBad = POC_MC_VERIFY_SAMPLES;
+        while (true) {
+            kBad = POC_MC_VERIFY_SAMPLES;
+            for (uint32_t k = 0; k < POC_MC_VERIFY_SAMPLES; k++) {
+                uint64_t off = (((k + 1) * args.size) / (POC_MC_VERIFY_SAMPLES + 1)) & ~7ULL;
+                if (off > lastOff) {
+                    off = lastOff;
+                }
+                const volatile __gm__ uint64_t *slot =
+                    reinterpret_cast<volatile __gm__ uint64_t *>(args.localBase + off);
+                const uint64_t got = *slot;
+                const uint64_t wordIdx = (static_cast<uint64_t>(core) * args.size + off) >> 3;
+                const uint64_t expect = (wordIdx * POC_PATTERN_K) ^ args.salt;
+                if (got != expect) {
+                    kBad = k;
+                    break;
+                }
+            }
+            if (kBad == POC_MC_VERIFY_SAMPLES) {
+                break;  // 全部采样点命中：数据已对内核可见
+            }
+            if (AscendC::GetSystemCycle() - tVerify0 > POC_MC_VERIFY_TIMEOUT_CYC) {
+                break;  // 超时：数据未按期到达
+            }
+        }
+        cVerify = AscendC::GetSystemCycle() - tVerify0;
+        if (kBad != POC_MC_VERIFY_SAMPLES) {
+            failCode = 0x900 + static_cast<int32_t>(kBad);  // 0x9xx = verify 读回校验失败
+        }
+    }
+
+    // 阶段统计回写：word[1]=total, [2]=init, [3]=append, [4]=commit, [5]=drain,
+    // [6]=wqe 数, [7]=verify 读回等待周期（未启用时为 0）
     const int64_t tEnd = AscendC::GetSystemCycle();
     PocStatusSet(st, 1, static_cast<uint64_t>(tEnd - tStart));
     PocStatusSet(st, 2, static_cast<uint64_t>(cInit));
@@ -183,6 +232,7 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
     PocStatusSet(st, 4, static_cast<uint64_t>(cCommit));
     PocStatusSet(st, 5, static_cast<uint64_t>(cDrain));
     PocStatusSet(st, 6, nWqe);
+    PocStatusSet(st, 7, static_cast<uint64_t>(cVerify));
     PocStatusSet(st, 0, (failCode == 0) ? POC_STATUS_OK : (POC_STATUS_FAIL_BASE + failCode));
     PocKernelEpilogue();  // c310 平台收尾约定，所有核无条件执行
 }
