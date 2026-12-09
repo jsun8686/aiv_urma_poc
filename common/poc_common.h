@@ -40,13 +40,13 @@ constexpr uint64_t POC_STAGE_COMMIT_OK = 0xE4;  // Commit 成功（Drain 前）
 // poc_hcomm_mc（多通道内核）下传参数（br_develop_910：classic 路径——CANN 9.1.0 无批量接口）
 struct PocMcKernelArgs {
     uint64_t channel;     // 本核绑定的 ChannelHandle（host 经 GM channelTbl 按下标下发）
-    uint64_t localBase;   // 本核搬运基址-本地（GM bufTbl[2*core]，各核 slice 互不重叠）
-    uint64_t remoteBase;  // 本核搬运基址-对端（GM bufTbl[2*core+1]；read=远端源，write=远端目的）
+    uint64_t localBase;   // 本核搬运基址-本地（GM bufTbl[1+2*core]，各核 slice 互不重叠）
+    uint64_t remoteBase;  // 本核搬运基址-对端（GM bufTbl[2+2*core]；read=远端源，write=远端目的；E1 轮转逐轮改写）
     uint64_t size;        // 单核搬运总字节数（= size/channels，按核均分）
     uint64_t chunkSize;   // 每次 WriteNbi/ReadNbi 的分块字节数
     uint64_t isRead;      // 1=对端->本地（ReadNbi），0=本地->对端（WriteNbi）
     uint64_t statusAddr;  // 本核状态槽基址（host 分配 channels*128B，每核 128B 槽）
-    uint64_t salt;        // 数据校验盐：0=关闭校验；非 0 时启用内核内清零 + Drain 后读回校验
+    uint64_t salt;        // 数据校验盐：0=关闭校验；非 0 时启用 Drain 后读回校验（经典模式附带内核内清零；E1 轮转模式跳过清零）
 };
 
 // --verify-data（数据一致性校验）模式共用常量

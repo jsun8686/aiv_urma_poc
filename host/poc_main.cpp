@@ -60,6 +60,7 @@ struct PocOptions {
     uint32_t warmup = 0;                    // 实验统计：计时段前丢弃的热身下发轮数
     bool verifyData = false;                // 数据一致性校验模式：按核均分 + 每轮内核内清零 + 读回校验
     bool roundSync = false;                 // 逐轮 [launch->sync->D2H->phase 打印]（独立于校验：salt 仍为 0）
+    bool verifyRotate = false;              // E1 判别实验（蕴含 verify-data）：跳过内核清零 + 逐轮轮转远程窗口
 };
 
 void Usage(const char *bin)
@@ -85,6 +86,11 @@ void Usage(const char *bin)
            "  --verify-data       data consistency check (read only): in-kernel zero each round,\n"
            "                      kernel read-back verify after Drain; layout is per-core sliced\n"
            "                      either way (size must divide by channels)\n"
+           "  --verify-rotate     E1 experiment (implies --verify-data): NO in-kernel zero (no MTE3\n"
+           "                      dirty lines) + remote source window rotates per round (core c\n"
+           "                      reads slice (c+round)%channels) so freshness comes from rotation\n"
+           "                      instead of zeroing; discriminates 'CQE precedes data' vs\n"
+           "                      'zero-stage L2 masking'\n"
            "  --round-sync        per-round [launch->sync->status] without verify-data: full\n"
            "                      per-round phase lines on the healthy salt=0 path (steady\n"
            "                      becomes per-round latency incl. ~10-40us host sync; use\n"
@@ -136,6 +142,8 @@ int ParseArgs(int argc, char **argv, PocOptions &opt)
             opt.repeats = static_cast<uint32_t>(atoi(next("--repeats")));
         } else if (k == "--verify-data") {
             opt.verifyData = true;
+        } else if (k == "--verify-rotate") {
+            opt.verifyRotate = true;
         } else if (k == "--round-sync") {
             opt.roundSync = true;
         } else if (k == "--help" || k == "-h") {
@@ -184,6 +192,14 @@ int ParseArgs(int argc, char **argv, PocOptions &opt)
     if (opt.size / opt.channels < 8) {
         printf("[POC][ERROR] per-core slice must be >= 8 bytes (--size / --channels)\n");
         return -1;
+    }
+    if (opt.verifyRotate) {
+        // E1 继承 verify-data 全套（salt/roundSync/分片校验/末轮全量比对），仅"内核清零"换"窗口轮转"
+        opt.verifyData = true;
+        if (opt.channels < 2) {
+            printf("[POC][ERROR] --verify-rotate requires --channels >= 2 (single channel cannot rotate)\n");
+            return -1;
+        }
     }
     if (opt.verifyData && opt.verify != "read") {
         printf("[POC][ERROR] --verify-data only supports --verify read (client pulls from server)\n");
@@ -276,6 +292,37 @@ int CheckBuffer(PocDynApi &api, void *devBuf, uint64_t size, uint64_t salt, size
             printf("[POC][DEBUG] first mismatch at word %zu: actual=0x%016llx expected=0x%016llx\n", i,
                    (unsigned long long)host[i], (unsigned long long)expect);
             return 1;
+        }
+    }
+    return 0;
+}
+
+// E1 轮转模式末轮全量校验：本地核 c 的 slice 内 word w ↔ 远程源 slice (c+rot)%channels
+// 的全局 word（sliceIdx*sliceWords + w）——pattern 与 server FillPattern 同式
+int CheckBufferRotated(PocDynApi &api, void *devBuf, uint64_t size, uint32_t channels, uint64_t rot, uint64_t salt,
+                       size_t &firstBadIdx)
+{
+    std::vector<uint64_t> host(size / sizeof(uint64_t) + 1, 0);
+    const int32_t ret = api.aclrtMemcpy(host.data(), host.size() * sizeof(uint64_t), devBuf, size, 2 /*D2H*/);
+    if (ret != 0) {
+        printf("[POC][ERROR] D2H memcpy failed, ret=%d\n", ret);
+        return -1;
+    }
+    const uint64_t sliceWords = size / channels / sizeof(uint64_t);
+    for (uint32_t c = 0; c < channels; c++) {
+        const uint64_t sliceIdx = (static_cast<uint64_t>(c) + rot) % channels;
+        for (uint64_t w = 0; w < sliceWords; w++) {
+            const uint64_t remoteWordIdx = sliceIdx * sliceWords + w;
+            const uint64_t expect = (remoteWordIdx * POC_PATTERN_K) ^ salt;
+            const uint64_t i = static_cast<uint64_t>(c) * sliceWords + w;
+            if (host[i] != expect) {
+                firstBadIdx = static_cast<size_t>(i);
+                printf("[POC][DEBUG] rotated mismatch at word %llu (core %u local w %llu): "
+                       "actual=0x%016llx expected=0x%016llx\n",
+                       (unsigned long long)i, c, (unsigned long long)w,
+                       (unsigned long long)host[i], (unsigned long long)expect);
+                return 1;
+            }
         }
     }
     return 0;
@@ -465,6 +512,9 @@ struct PocLaunchPlan {
     uint32_t blockDim = 1;           // mc = channels；老内核路径恒为 1
     void *channelTblBuf = nullptr;   // mc：GM 通道句柄表（非空才需释放）
     void *bufTblBuf = nullptr;       // mc：GM 搬运基址表（非空才需释放）
+    std::vector<uint64_t> bufTblHost;  // mc：bufTbl 的 host 镜像（E1 轮转逐轮改写远程项后 H2D）
+    uint64_t remoteBase = 0;           // E1：对端 buffer 起点（轮转改写的基准）
+    uint64_t perCore = 0;              // E1：每核 slice 字节数
 };
 
 // 轮循环产出统计
@@ -495,26 +545,32 @@ int SetupMcLaunch(PocDynApi &api, const PocOptions &opt, void *devBuf, void *sta
         printf("[POC][ERROR] channelTbl H2D ret=%d\n", ret);
         return -1;
     }
-    // 搬运基址表：交错 [2*core]=本地, [2*core+1]=对端，恒为按核分片（每核 perCore 互不重叠）
-    ret = api.aclrtMalloc(&plan.bufTblBuf, opt.channels * 2 * sizeof(uint64_t), 0);
+    // 搬运基址表：[0]=对端 buffer 起点（常量锚，轮转不触碰），[1+2*core]=本地, [2+2*core]=对端，
+    // 恒为按核分片（每核 perCore 互不重叠）；E1 轮转模式由 RunRounds 逐轮改写 [2+2c] 远程项
+    const uint64_t tblWords = opt.channels * 2 + 1;
+    ret = api.aclrtMalloc(&plan.bufTblBuf, tblWords * sizeof(uint64_t), 0);
     if (ret != 0 || plan.bufTblBuf == nullptr) {
         printf("[POC][ERROR] aclrtMalloc bufTbl ret=%d\n", ret);
         return -1;
     }
     const uint64_t perCore = opt.size / opt.channels;
-    std::vector<uint64_t> bufTblHost(opt.channels * 2, 0);
+    plan.bufTblHost.assign(tblWords, 0);
+    plan.remoteBase = reinterpret_cast<uint64_t>(remoteMem.addr);
+    plan.perCore = perCore;
+    plan.bufTblHost[0] = plan.remoteBase;
     for (uint32_t c = 0; c < opt.channels; c++) {
-        bufTblHost[c * 2] = reinterpret_cast<uint64_t>(devBuf) + c * perCore;
-        bufTblHost[c * 2 + 1] = reinterpret_cast<uint64_t>(remoteMem.addr) + c * perCore;
+        plan.bufTblHost[1 + c * 2] = reinterpret_cast<uint64_t>(devBuf) + c * perCore;
+        plan.bufTblHost[2 + c * 2] = plan.remoteBase + c * perCore;
     }
-    ret = api.aclrtMemcpy(plan.bufTblBuf, opt.channels * 2 * sizeof(uint64_t), bufTblHost.data(),
-                          opt.channels * 2 * sizeof(uint64_t), 1 /*H2D*/);
+    ret = api.aclrtMemcpy(plan.bufTblBuf, tblWords * sizeof(uint64_t), plan.bufTblHost.data(),
+                          tblWords * sizeof(uint64_t), 1 /*H2D*/);
     if (ret != 0) {
         printf("[POC][ERROR] bufTbl H2D ret=%d\n", ret);
         return -1;
     }
     // 参数拍平 7 个 uint64（channelTbl/bufTbl/ioBytes/chunk/isRead/status/salt，与 kernel
-    // 签名一致）+ 8B overflow 尾槽 = 64B，与 fatbin __CCE_KernelArgSize NOTE 口径对齐
+    // 签名一致）+ 8B overflow 尾槽 = 64B，与 fatbin __CCE_KernelArgSize NOTE 口径对齐。
+    // isRead 携带模式位：bit0=方向，bit1=E1 轮转（内核据此跳过清零、期望值走远程源全局序号）
     plan.blockDim = opt.channels;
     plan.argsSize = sizeof(uint64_t) * 8;
     plan.kargs[0] = reinterpret_cast<uint64_t>(plan.channelTblBuf);
@@ -522,15 +578,18 @@ int SetupMcLaunch(PocDynApi &api, const PocOptions &opt, void *devBuf, void *sta
     plan.kargs[2] = perCore;
     plan.kargs[3] = opt.chunk;
     plan.kargs[4] = (opt.verify == "read") ? 1 : 0;
+    if (opt.verifyRotate) {
+        plan.kargs[4] |= 2;  // bit1：E1 轮转模式
+    }
     plan.kargs[5] = reinterpret_cast<uint64_t>(statusBuf);
     plan.kargs[6] = opt.verifyData ? 0xA5A5A5A5A5A5A5A5ULL : 0;  // server 盐；0=关闭内核读回校验
     plan.kargs[7] = reinterpret_cast<uint64_t>(overflowBuf);
     printf("[POC] launch args(mc): chTbl=%#llx bufTbl=%#llx perCore=%llu chunk=%llu isRead=%llu "
-           "status=%#llx salt=%#llx verify=%u blocks=%u\n",
+           "status=%#llx salt=%#llx verify=%u rotate=%u blocks=%u\n",
            (unsigned long long)plan.kargs[0], (unsigned long long)plan.kargs[1], (unsigned long long)perCore,
            (unsigned long long)plan.kargs[3], (unsigned long long)plan.kargs[4],
            (unsigned long long)plan.kargs[5], (unsigned long long)plan.kargs[6],
-           opt.verifyData ? 1u : 0u, plan.blockDim);
+           opt.verifyData ? 1u : 0u, opt.verifyRotate ? 1u : 0u, plan.blockDim);
     return 0;
 }
 
@@ -646,6 +705,22 @@ int RunRounds(PocDynApi &api, const PocOptions &opt, void *func, void *devBuf, v
         const uint64_t t0 = (timed && roundSync) ? PocNowUs() : 0;
         if (timed && !roundSync && r == opt.warmup) {
             tSeg0 = PocNowUs();  // 连发计时段首（首个计时轮 launch 前）
+        }
+        if (opt.verifyRotate) {
+            // E1：逐轮轮转远程源窗口（核 c 读远程 slice (c+r+1)%n；r+1==n 时回到经典映射，
+            // 与上一轮 (c+n-1)%n 仍互异——freshness 成立）。只改写 [2+2c] 远程项，
+            // [0] 对端起点锚与 [1+2c] 本地项不动
+            const uint64_t rot = static_cast<uint64_t>(r + 1);
+            for (uint32_t c = 0; c < plan.blockDim; c++) {
+                plan.bufTblHost[2 + c * 2] =
+                    plan.remoteBase + ((static_cast<uint64_t>(c) + rot) % plan.blockDim) * plan.perCore;
+            }
+            const size_t tblBytes = plan.bufTblHost.size() * sizeof(uint64_t);
+            if (api.aclrtMemcpy(plan.bufTblBuf, tblBytes, plan.bufTblHost.data(), tblBytes, 1 /*H2D*/) != 0) {
+                printf("[POC][ERROR] bufTbl rotate H2D failed (round %u/%u)\n", r + 1, totalRounds);
+                failed = true;
+                break;
+            }
         }
         const int32_t lr = LaunchPocKernel(api, func, plan.blockDim, stream, plan.kargs, plan.argsSize);
         if (lr != 0) {
@@ -1143,10 +1218,14 @@ int main(int argc, char **argv)
             }
             PrintRunStats(opt, plan, stats, useMc);
             if (opt.verify == "read") {
-                // 全量数据校验（read 模式：本地是校验方，salt 是 server 的；校验模式下末轮
-                // 从零恢复，全量比对即新鲜性铁证）
+                // 全量数据校验（read 模式：本地是校验方，salt 是 server 的；经典校验模式下
+                // 末轮从零恢复，全量比对即新鲜性铁证；E1 轮转模式按末轮窗口映射比对）
                 size_t badIdx = 0;
-                const int chk = CheckBuffer(api, devBuf, opt.size, 0xA5A5A5A5A5A5A5A5ULL, badIdx);
+                const int chk = opt.verifyRotate
+                    ? CheckBufferRotated(api, devBuf, opt.size, opt.channels,
+                                         static_cast<uint64_t>(opt.warmup + opt.repeats),
+                                         0xA5A5A5A5A5A5A5A5ULL, badIdx)
+                    : CheckBuffer(api, devBuf, opt.size, 0xA5A5A5A5A5A5A5ULL, badIdx);
                 // 无论成功失败都通知server，保证远端buffer/channel在client完成读操作前保持存活
                 if (NotifyReadResult(oobFd, chk == 0) != 0) {
                     break;
@@ -1156,7 +1235,7 @@ int main(int argc, char **argv)
                     break;
                 }
                 printf("[POC][RESULT][PASS] read path verified (%llu bytes%s)\n", (unsigned long long)opt.size,
-                       opt.verifyData ? ", data-consistency mode" : "");
+                       opt.verifyRotate ? ", E1 rotate mode" : (opt.verifyData ? ", data-consistency mode" : ""));
             } else {
                 // 通知 server 校验
                 const char sig = 'R';

@@ -11,8 +11,8 @@
  *
  * AIV 多通道校验内核（A5 / dav-3510，fatbin 设备侧编译单元；br_develop_910：classic 路径）。
  *   blockDim == 通道数：每个 AIV 核绑定一条独立通道（host 侧 channelTbl 按下标一一对应），
- *   搬运基址经 GM bufTbl 交错下发（[2*core]=本地，[2*core+1]=对端），按核均分
- *   perCore = size/channels——各核 slice 互不重叠（host 入参强校验整除）。
+ *   搬运基址经 GM bufTbl 下发（[0]=对端起点常量锚，[1+2*core]=本地，[2+2*core]=对端），
+ *   按核均分 perCore = size/channels——各核 slice 互不重叠（host 入参强校验整除）。
  *   提交路径（classic，CANN 9.1.0 无批量接口）：Nbi<false> 攒 WQE + 一次 Commit + Drain。
  *   全量清零（--verify-data，isRead 且 salt != 0 时启用）：Init 后、WQE 构建前，
  *     内核内 MTE3 以 32KB 分块 DataCopy(UB->GM) 清零本核 slice，fence 保证清零完成
@@ -25,6 +25,11 @@
  *     等待周期回写 word[7]，超时（~500ms）报 0x9xx，失败取证 word[9]=arm0 值/
  *     word[10]=arm2 值/word[11]=救援臂掩码/word[12]=localBase——用于判别
  *     Drain/CQE 完成语义与 AIV 读路径的一致性域。
+ *   E1 轮转判别模式（--verify-rotate，isRead bit1）：跳过内核内清零（排除 MTE3 脏行
+ *     混淆——单独检验"CQE 完成时数据是否已可读"）；host 逐轮把 bufTbl 的 [2+2c] 远程项
+ *     改写为轮转窗口（核 c 读远程 slice (c+round)%n），期望 wordIdx = (remoteBase+off-
+ *     bufTbl[0])/8——上一轮陈旧数据必失配，freshness 不依赖清零。判读：drain 后 verify
+ *     瞬时通过→CQE 语义成立（经典模式长等待=清零自伤）；仍需数据时间→CQE 恒早于数据。
  *   阶段耗时统计（AscendC::GetSystemCycle）：每核状态槽 word[1..9] = total/init/append/
  *   commit/drain 周期数、wqe 数、verify 等待、zero 清零与失败取证（布局见 poc_common.h
  *   尾注），host 侧按 total cycles 对 wall time 自动标定频率后折算各阶段 us 打印。
@@ -41,17 +46,24 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
 {
     const uint32_t core = GetBlockIdx();
     const uint64_t channel = *reinterpret_cast<__gm__ const uint64_t *>(channelTbl + core * sizeof(uint64_t));
-    // bufTbl 交错布局：[2*core]=本地基址，[2*core+1]=对端基址
-    const uint64_t localBase = *reinterpret_cast<__gm__ const uint64_t *>(bufTbl + core * 2 * sizeof(uint64_t));
+    // bufTbl 布局：[0]=对端 buffer 起点（常量锚，E1 轮转不触碰——期望值公式基准），
+    // [1+2*core]=本地基址，[2+2*core]=对端基址（E1 轮转模式下 host 逐轮改写为
+    // slice (core+round)%n 的窗口——本核直接用表中值作 WQE 源，无需内核侧取模）
+    const uint64_t remoteStart = *reinterpret_cast<__gm__ const uint64_t *>(bufTbl);
+    const uint64_t localBase =
+        *reinterpret_cast<__gm__ const uint64_t *>(bufTbl + (1 + core * 2) * sizeof(uint64_t));
     const uint64_t remoteBase =
-        *reinterpret_cast<__gm__ const uint64_t *>(bufTbl + (core * 2 + 1) * sizeof(uint64_t));
+        *reinterpret_cast<__gm__ const uint64_t *>(bufTbl + (2 + core * 2) * sizeof(uint64_t));
+    // isRead 携带模式位：bit0=方向（1=read），bit1=E1 轮转模式（跳过内核清零——判别
+    // "CQE 完成时数据是否已可读"，排除 MTE3 脏行混淆）
+    const bool rotateMode = (isRead & 2ULL) != 0;
     PocMcKernelArgs args {};
     args.channel = channel;
     args.localBase = localBase;
     args.remoteBase = remoteBase;
     args.size = ioBytes;
     args.chunkSize = chunkSize;
-    args.isRead = isRead;
+    args.isRead = isRead & 1ULL;
     args.statusAddr = statusAddr + static_cast<uint64_t>(core) * 128;  // 每核独立 128B 状态槽（16 words）
     args.salt = salt;
 
@@ -96,14 +108,16 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
     cInit = AscendC::GetSystemCycle() - tStart;  // 含 Init 阶段的 buffer 准备
     PocStatusSet(st, 0, POC_STAGE_INIT_OK);
 
-    // ── 全量清零（--verify-data）：内核内 MTE3 清零本地 slice，替代 host aclrtMemset ──
+    // ── 全量清零（--verify-data 经典模式，rotateMode 跳过）：内核内 MTE3 清零本地 slice ──
+    // E1 轮转模式跳过清零正是判别实验要点：无 MTE3 脏行干扰下单独检验 CQE 完成语义——
+    // drain 后 verify 瞬时通过=CQE 语义成立（经典模式的长等待=清零自伤）；仍需数据时间=CQE 恒早。
     // 动机：host memset 走 SDMA 引擎，其完成与 URMA 写/AIV 读之间的次序未被 fence；
     // 内核内 DataCopy(UB->GM) 与后续 WQE 数据落盘同流有序：清零完成（MTE3_S fence）后
     // 才进 append/commit，URMA 数据必在零之后到达——次序闭环，新鲜性不再依赖跨引擎
     // API 假设。分块 32KB；host 侧已校验 perCore 为 32 的倍数（DataCopy 最小粒度 32B）。
     // 清零周期写 word[8]。
     int64_t cZero = 0;
-    if (args.isRead != 0 && args.salt != 0) {
+    if (args.isRead != 0 && args.salt != 0 && !rotateMode) {
         const int64_t tZero0 = AscendC::GetSystemCycle();
         const uint32_t zeroWords = POC_MC_ZERO_BLOCK / sizeof(uint64_t);
         for (uint32_t i = 0; i < zeroWords; i++) {
@@ -202,8 +216,10 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
     }
 
     // ── verify 读回校验（--verify-data）：Drain 后轮询本地 slice 采样点直至数据到达 ──
-    // 采样点在核 slice 内均匀分布（8B 对齐）；按核均分布局下，缓冲区相对字序号
-    // = (core*size + off)/8，期望值 = (wordIdx*K)^salt（与 host FillPattern 完全同式）。
+    // 采样点在核 slice 内均匀分布（8B 对齐）；期望 wordIdx = (remoteBase+off-
+    // remoteStart)/8——经典模式（remoteBase=remoteStart+core*size）即 (core*size+off)/8，
+    // E1 轮转模式（远程项已轮转）即源 slice 的全局序号；期望值 = (wordIdx*K)^salt
+    // （与 host FillPattern 完全同式）。
     // volatile GM 读防止编译器把轮询读外提成单次读。
     // 三臂读回（Layer 2 可见性定位实验，一次运行出全部答案）：
     //   arm0 裸 volatile 标量读（基线；官方代码从不这样读引擎写的 GM）；
@@ -239,7 +255,7 @@ extern "C" __global__ __aicore__ void poc_hcomm_mc(uint64_t channelTbl, uint64_t
                 if (off > lastOff) {
                     off = lastOff;
                 }
-                const uint64_t wordIdx = (static_cast<uint64_t>(core) * args.size + off) >> 3;
+                const uint64_t wordIdx = (args.remoteBase + off - remoteStart) >> 3;
                 const uint64_t expect = (wordIdx * POC_PATTERN_K) ^ args.salt;
                 // arm0：裸 volatile 标量读
                 const volatile __gm__ uint64_t *slot =
